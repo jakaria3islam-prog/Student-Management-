@@ -58,6 +58,7 @@ interface AuthContextValue {
     payerName?: string;
     payerPhone?: string;
   }) => Promise<AuthActionResult>;
+  checkOrderStatus: (orderId: string) => Promise<AuthActionResult>;
   refreshSession: () => Promise<void>;
   logout: () => Promise<void>;
   authedFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -404,6 +405,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const checkOrderStatus: AuthContextValue['checkOrderStatus'] = async (orderId) => {
+    try {
+      const res = await authedFetch(`/api/subscription/orders/${encodeURIComponent(orderId)}/status`);
+      const data = (await res.json()) as { error?: string; subscription?: SubscriptionState };
+      if (!res.ok || !data.subscription) {
+        return { ok: false, error: data.error || 'Could not check order status.' };
+      }
+      setSubscription(data.subscription);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: lang === 'bn' ? 'নেটওয়ার্ক সমস্যা।' : 'Network error.' };
+    }
+  };
+
   const logout = async () => {
     const prevUid = user?.id;
     await signOut(auth);
@@ -435,6 +450,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         loginWithEmail,
         loginWithGoogle,
         activateSubscription,
+        checkOrderStatus,
         refreshSession,
         logout,
         authedFetch,

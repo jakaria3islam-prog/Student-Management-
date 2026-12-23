@@ -17,7 +17,9 @@ const SUPABASE_SECRET_KEY = (
   ''
 ).trim();
 const EXTERNAL_ADMIN_API_KEY = (process.env.EXTERNAL_ADMIN_API_KEY || '').trim();
-const ADMIN_WEBHOOK_URL = (process.env.ADMIN_WEBHOOK_URL || '').trim();
+const CALLBACK_SIGNING_SECRET = (process.env.CALLBACK_SIGNING_SECRET || '').trim();
+const DEFAULT_ADMIN_WEBHOOK_URL = 'https://newone-ufzy.onrender.com/api/integrations/orders';
+const ADMIN_WEBHOOK_URL = (process.env.ADMIN_WEBHOOK_URL || DEFAULT_ADMIN_WEBHOOK_URL).trim();
 
 const TRIAL_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -390,14 +392,22 @@ function timingSafeKeyEqual(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
+function verifyHmacSignature(rawBody: string, signatureHeader: string, secret: string): boolean {
+  const cleaned = signatureHeader.replace(/^sha256=/i, '').trim().toLowerCase();
+  if (!cleaned) return false;
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  return timingSafeKeyEqual(cleaned, expected);
+}
+
 function requireExternalAdminApiKey(req: Request, res: Response, next: NextFunction) {
-  if (!EXTERNAL_ADMIN_API_KEY) {
+  if (!EXTERNAL_ADMIN_API_KEY && !CALLBACK_SIGNING_SECRET) {
     res.status(503).json({
       error: 'External admin API key is not configured. Set EXTERNAL_ADMIN_API_KEY in Secrets.',
       code: 'ADMIN_API_NOT_CONFIGURED',
     });
     return;
   }
+
   const headerKey = req.headers['x-api-key'];
   const authHeader = req.headers.authorization;
   let provided = '';
@@ -406,11 +416,33 @@ function requireExternalAdminApiKey(req: Request, res: Response, next: NextFunct
   } else if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
     provided = authHeader.slice(7).trim();
   }
-  if (!provided || !timingSafeKeyEqual(provided, EXTERNAL_ADMIN_API_KEY)) {
-    res.status(401).json({ error: 'Invalid or missing API key.' });
+
+  if (EXTERNAL_ADMIN_API_KEY && provided && timingSafeKeyEqual(provided, EXTERNAL_ADMIN_API_KEY)) {
+    next();
     return;
   }
-  next();
+
+  if (CALLBACK_SIGNING_SECRET) {
+    const callbackSecret =
+      (typeof req.headers['x-webhook-secret'] === 'string' && req.headers['x-webhook-secret'].trim()) ||
+      (typeof req.headers['x-callback-secret'] === 'string' && req.headers['x-callback-secret'].trim()) ||
+      '';
+    if (callbackSecret && timingSafeKeyEqual(callbackSecret, CALLBACK_SIGNING_SECRET)) {
+      next();
+      return;
+    }
+    const sigHeader =
+      (typeof req.headers['x-webhook-signature'] === 'string' && req.headers['x-webhook-signature']) ||
+      (typeof req.headers['x-signature'] === 'string' && req.headers['x-signature']) ||
+      '';
+    const rawBody = (req as Request & { rawBody?: string }).rawBody || '';
+    if (sigHeader && rawBody && verifyHmacSignature(rawBody, sigHeader, CALLBACK_SIGNING_SECRET)) {
+      next();
+      return;
+    }
+  }
+
+  res.status(401).json({ error: 'Invalid or missing API key or signature.' });
 }
 
 function isSafeWebhookUrl(raw: string): URL | null {
@@ -438,42 +470,201 @@ function isSafeWebhookUrl(raw: string): URL | null {
 }
 
 async function notifyAdminWebhook(payload: Record<string, unknown>) {
-  if (!ADMIN_WEBHOOK_URL) return;
+  if (!ADMIN_WEBHOOK_URL) return { ok: false, status: 0, error: 'ADMIN_WEBHOOK_URL not set' };
   const safeUrl = isSafeWebhookUrl(ADMIN_WEBHOOK_URL);
   if (!safeUrl) {
-    console.warn('Admin webhook skipped: ADMIN_WEBHOOK_URL must be a valid public http/https URL.');
-    return;
+    console.warn('WebKino order POST skipped: ADMIN_WEBHOOK_URL must be a valid public http/https URL.');
+    return { ok: false, status: 0, error: 'Invalid ADMIN_WEBHOOK_URL' };
+  }
+  const bodyStr = JSON.stringify(payload);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (EXTERNAL_ADMIN_API_KEY) {
+    headers['x-api-key'] = EXTERNAL_ADMIN_API_KEY;
   }
   try {
+    // 45s timeout allows free-tier Render target services to wake up from sleep
     const resp = await fetch(safeUrl.toString(), {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(EXTERNAL_ADMIN_API_KEY ? { 'x-api-key': EXTERNAL_ADMIN_API_KEY } : {}),
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
+      headers,
+      body: bodyStr,
+      signal: AbortSignal.timeout(45000),
     });
+    const respText = (await resp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300);
     if (!resp.ok) {
-      console.warn(`Admin webhook failed with HTTP ${resp.status}`);
-    } else {
-      console.log(`Admin webhook delivered (HTTP ${resp.status})`);
+      console.warn(`WebKino order POST failed — HTTP ${resp.status}: ${respText || '(empty body)'}`);
+      return { ok: false, status: resp.status, error: respText || `HTTP ${resp.status}` };
     }
+    console.log(`WebKino order POST succeeded — HTTP ${resp.status}: ${respText || 'OK'}`);
+    return { ok: true, status: resp.status, body: respText };
   } catch (err) {
-    console.warn('Admin webhook notification failed:', err instanceof Error ? err.message : err);
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`WebKino order POST network error: ${msg}`);
+    return { ok: false, status: 0, error: msg };
   }
+}
+
+type OrderTransitionResult =
+  | { ok: true; order: Record<string, unknown> }
+  | { ok: false; statusCode: number; error: string; currentStatus?: string };
+
+async function processOrderApproval(orderId: string): Promise<OrderTransitionResult> {
+  const { data: existing, error: fetchErr } = await supabase!
+    .from('subscription_payments')
+    .select('*')
+    .eq('id', orderId)
+    .maybeSingle();
+  if (fetchErr) throw new Error(fetchErr.message);
+  if (!existing) {
+    return { ok: false, statusCode: 404, error: 'Order not found.' };
+  }
+  const currentStatus = existing.status || 'approved';
+  if (currentStatus !== 'pending') {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: `Order is already ${currentStatus}.`,
+      currentStatus,
+    };
+  }
+
+  const planId = normalizePlanId(existing.plan);
+  if (!planId) {
+    return { ok: false, statusCode: 400, error: 'Invalid plan on order.' };
+  }
+  const plan = PLAN_CONFIG[planId];
+
+  const { data: userRow, error: userErr } = await supabase!
+    .from('app_users')
+    .select('*')
+    .eq('id', existing.user_id)
+    .maybeSingle();
+  if (userErr) throw new Error(userErr.message);
+  if (!userRow) {
+    return { ok: false, statusCode: 404, error: 'User account not found.' };
+  }
+
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const curEndsMs = userRow.subscription_ends_at
+    ? new Date(userRow.subscription_ends_at).getTime()
+    : 0;
+  const startMs = Math.max(now, curEndsMs);
+  const endMs = startMs + plan.days * DAY_MS;
+  const periodStart = new Date(startMs).toISOString();
+  const periodEnd = new Date(endMs).toISOString();
+
+  // Atomic transition from pending -> approved so duplicate callbacks cannot double-extend
+  const { data: approvedRow, error: approveErr } = await supabase!
+    .from('subscription_payments')
+    .update({
+      status: 'approved',
+      period_start: periodStart,
+      period_end: periodEnd,
+      reviewed_at: nowIso,
+      rejection_reason: null,
+    })
+    .eq('id', orderId)
+    .eq('status', 'pending')
+    .select('*')
+    .maybeSingle();
+  if (approveErr) throw new Error(approveErr.message);
+  if (!approvedRow) {
+    return { ok: false, statusCode: 409, error: 'Order was already processed.', currentStatus: 'processed' };
+  }
+
+  const { error: updUserErr } = await supabase!
+    .from('app_users')
+    .update({
+      subscription_ends_at: periodEnd,
+      active_plan: planId,
+    })
+    .eq('id', existing.user_id);
+  if (updUserErr) throw new Error(updUserErr.message);
+
+  return {
+    ok: true,
+    order: {
+      id: approvedRow.id,
+      status: 'approved',
+      plan: planId,
+      periodStart,
+      periodEnd,
+      reviewedAt: nowIso,
+    },
+  };
+}
+
+async function processOrderRejection(
+  orderId: string,
+  reason: string | null
+): Promise<OrderTransitionResult> {
+  const { data: existing, error: fetchErr } = await supabase!
+    .from('subscription_payments')
+    .select('id, status')
+    .eq('id', orderId)
+    .maybeSingle();
+  if (fetchErr) throw new Error(fetchErr.message);
+  if (!existing) {
+    return { ok: false, statusCode: 404, error: 'Order not found.' };
+  }
+  const currentStatus = existing.status || 'approved';
+  if (currentStatus !== 'pending') {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: `Order is already ${currentStatus}.`,
+      currentStatus,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanReason = reason ? reason.trim().slice(0, 240) : null;
+  const { data: rejectedRow, error: rejErr } = await supabase!
+    .from('subscription_payments')
+    .update({
+      status: 'rejected',
+      rejection_reason: cleanReason,
+      reviewed_at: nowIso,
+    })
+    .eq('id', orderId)
+    .eq('status', 'pending')
+    .select('*')
+    .maybeSingle();
+  if (rejErr) throw new Error(rejErr.message);
+  if (!rejectedRow) {
+    return { ok: false, statusCode: 409, error: 'Order was already processed.', currentStatus: 'processed' };
+  }
+
+  return {
+    ok: true,
+    order: {
+      id: rejectedRow.id,
+      status: 'rejected',
+      rejectionReason: rejectedRow.rejection_reason || null,
+      reviewedAt: nowIso,
+    },
+  };
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  app.use(
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
   app.get('/api/config', (_req, res) => {
     res.json({
       supabaseConfigured: Boolean(supabase),
       firebaseProjectId: FIREBASE_PROJECT_ID,
       trialDays: TRIAL_DAYS,
-      approvalRequired: Boolean(EXTERNAL_ADMIN_API_KEY),
+      approvalRequired: Boolean(EXTERNAL_ADMIN_API_KEY || CALLBACK_SIGNING_SECRET),
       plans: PLAN_CONFIG,
     });
   });
@@ -542,7 +733,7 @@ async function startServer() {
         const plan = PLAN_CONFIG[planId];
         const now = Date.now();
         const nowIso = new Date(now).toISOString();
-        const needsApproval = Boolean(EXTERNAL_ADMIN_API_KEY);
+        const needsApproval = Boolean(EXTERNAL_ADMIN_API_KEY || CALLBACK_SIGNING_SECRET);
         const currentEndsMs = req.appUser!.subscription_ends_at
           ? new Date(req.appUser!.subscription_ends_at).getTime()
           : 0;
@@ -580,26 +771,18 @@ async function startServer() {
           throw new Error(payErr.message);
         }
 
-        // Notify connected Admin Panel whenever ADMIN_WEBHOOK_URL is configured (without exposing secrets)
+        // Send new order to WebKino's external order API (without exposing secrets)
         void notifyAdminWebhook({
-          source: 'student-management-system',
-          event: 'subscription_order.created',
-          order: {
-            id: baseRow.id,
-            userId: req.appUser!.id,
-            userName: req.appUser!.name,
-            userEmail: req.appUser!.email,
-            payerName,
-            plan: planId,
-            days: plan.days,
-            amount: plan.amount,
-            currency: plan.currency,
-            method,
-            transactionId,
-            payerPhone: payerPhone || null,
-            status: baseRow.status,
-            createdAt: nowIso,
-          },
+          external_order_id: baseRow.id,
+          customer_name: payerName || req.appUser!.name,
+          customer_email: req.appUser!.email,
+          customer_phone: payerPhone,
+          plan_name: planId,
+          amount: plan.amount,
+          currency: 'BDT',
+          payment_method: method,
+          sender_number: payerPhone,
+          trx_id: transactionId,
         });
 
         if (needsApproval) {
@@ -707,90 +890,12 @@ async function startServer() {
         return;
       }
       try {
-        const { data: existing, error: fetchErr } = await supabase!
-          .from('subscription_payments')
-          .select('*')
-          .eq('id', orderId)
-          .maybeSingle();
-        if (fetchErr) throw new Error(fetchErr.message);
-        if (!existing) {
-          res.status(404).json({ error: 'Order not found.' });
+        const result = await processOrderApproval(orderId);
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
           return;
         }
-        const currentStatus = existing.status || 'approved';
-        if (currentStatus !== 'pending') {
-          res.status(409).json({ error: `Order is already ${currentStatus}.` });
-          return;
-        }
-
-        const planId = normalizePlanId(existing.plan);
-        if (!planId) {
-          res.status(400).json({ error: 'Invalid plan on order.' });
-          return;
-        }
-        const plan = PLAN_CONFIG[planId];
-
-        const { data: userRow, error: userErr } = await supabase!
-          .from('app_users')
-          .select('*')
-          .eq('id', existing.user_id)
-          .maybeSingle();
-        if (userErr) throw new Error(userErr.message);
-        if (!userRow) {
-          res.status(404).json({ error: 'User account not found.' });
-          return;
-        }
-
-        const now = Date.now();
-        const nowIso = new Date(now).toISOString();
-        const curEndsMs = userRow.subscription_ends_at
-          ? new Date(userRow.subscription_ends_at).getTime()
-          : 0;
-        const startMs = Math.max(now, curEndsMs);
-        const endMs = startMs + plan.days * DAY_MS;
-        const periodStart = new Date(startMs).toISOString();
-        const periodEnd = new Date(endMs).toISOString();
-
-        // Atomic transition from pending -> approved so double-clicks cannot extend twice
-        const { data: approvedRow, error: approveErr } = await supabase!
-          .from('subscription_payments')
-          .update({
-            status: 'approved',
-            period_start: periodStart,
-            period_end: periodEnd,
-            reviewed_at: nowIso,
-            rejection_reason: null,
-          })
-          .eq('id', orderId)
-          .eq('status', 'pending')
-          .select('*')
-          .maybeSingle();
-        if (approveErr) throw new Error(approveErr.message);
-        if (!approvedRow) {
-          res.status(409).json({ error: 'Order was already processed.' });
-          return;
-        }
-
-        const { error: updUserErr } = await supabase!
-          .from('app_users')
-          .update({
-            subscription_ends_at: periodEnd,
-            active_plan: planId,
-          })
-          .eq('id', existing.user_id);
-        if (updUserErr) throw new Error(updUserErr.message);
-
-        res.json({
-          ok: true,
-          order: {
-            id: approvedRow.id,
-            status: 'approved',
-            plan: planId,
-            periodStart,
-            periodEnd,
-            reviewedAt: nowIso,
-          },
-        });
+        res.json({ ok: true, order: result.order });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'Approval error.' });
       }
@@ -810,51 +915,176 @@ async function startServer() {
         return;
       }
       try {
-        const { data: existing, error: fetchErr } = await supabase!
+        const result = await processOrderRejection(orderId, reason);
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true, order: result.order });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Rejection error.' });
+      }
+    }
+  );
+
+  // --- Public WebKino Approval/Rejection Callback Receiver ---
+  app.post('/api/webhooks/webkino', requireSupabase, async (req, res) => {
+    if (!CALLBACK_SIGNING_SECRET && !EXTERNAL_ADMIN_API_KEY) {
+      res.status(503).json({ error: 'Webhook signing secret is not configured.' });
+      return;
+    }
+
+    const rawBody = (req as Request & { rawBody?: string }).rawBody || '';
+    if (CALLBACK_SIGNING_SECRET) {
+      const sigHeader = req.headers['x-webkino-signature'];
+      const tsHeader = req.headers['x-webkino-timestamp'];
+      const signature = typeof sigHeader === 'string' ? sigHeader.trim() : '';
+      const timestamp = typeof tsHeader === 'string' ? tsHeader.trim() : '';
+      if (!signature || !timestamp || !rawBody) {
+        res.status(401).json({ error: 'Missing X-WebKino-Signature or X-WebKino-Timestamp header.' });
+        return;
+      }
+      const signedPayload = `${timestamp}.${rawBody}`;
+      if (!verifyHmacSignature(signedPayload, signature, CALLBACK_SIGNING_SECRET)) {
+        res.status(401).json({ error: 'Invalid X-WebKino-Signature.' });
+        return;
+      }
+    } else if (EXTERNAL_ADMIN_API_KEY) {
+      const headerKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
+      if (!headerKey || !timingSafeKeyEqual(headerKey, EXTERNAL_ADMIN_API_KEY)) {
+        res.status(401).json({ error: 'Invalid or missing x-api-key.' });
+        return;
+      }
+    }
+
+    const event = typeof req.body?.event === 'string' ? req.body.event.trim().toLowerCase() : '';
+    const externalOrderId =
+      typeof req.body?.external_order_id === 'string' ? req.body.external_order_id.trim() : '';
+    const status = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
+    const approvedFlag = req.body?.approved;
+    const adminNotes =
+      typeof req.body?.admin_notes === 'string' ? req.body.admin_notes.trim().slice(0, 240) : null;
+
+    if (!externalOrderId) {
+      res.status(400).json({ error: 'external_order_id is required.' });
+      return;
+    }
+
+    const isApprove =
+      event === 'order.approved' || approvedFlag === true || status === 'approved';
+    const isReject =
+      event === 'order.rejected' ||
+      approvedFlag === false ||
+      status === 'rejected' ||
+      status === 'cancelled' ||
+      status === 'canceled';
+
+    if (!isApprove && !isReject) {
+      res.status(400).json({ error: 'Unrecognized callback event/status.' });
+      return;
+    }
+
+    try {
+      const result = isApprove
+        ? await processOrderApproval(externalOrderId)
+        : await processOrderRejection(externalOrderId, adminNotes);
+
+      if (!result.ok) {
+        if (result.statusCode === 409) {
+          // Idempotent 200 so WebKino doesn't keep retrying already-processed orders
+          res.json({ ok: true, already_processed: true, status: result.currentStatus });
+          return;
+        }
+        res.status(result.statusCode).json({ error: result.error });
+        return;
+      }
+
+      console.log(`WebKino callback processed: ${externalOrderId} -> ${isApprove ? 'approved' : 'rejected'}`);
+      res.json({ ok: true, external_order_id: externalOrderId, order: result.order });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Callback processing error.' });
+    }
+  });
+
+  // --- Authenticated Order Status Sync via GET ${ADMIN_WEBHOOK_URL}/${external_order_id} ---
+  app.get(
+    '/api/subscription/orders/:id/status',
+    requireSupabase,
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res) => {
+      const orderId = String(req.params.id || '').trim();
+      if (!orderId) {
+        res.status(400).json({ error: 'Order ID is required.' });
+        return;
+      }
+      try {
+        const { data: localOrder, error: localErr } = await supabase!
           .from('subscription_payments')
-          .select('id, status')
+          .select('*')
           .eq('id', orderId)
+          .eq('user_id', req.appUser!.id)
           .maybeSingle();
-        if (fetchErr) throw new Error(fetchErr.message);
-        if (!existing) {
+        if (localErr) throw new Error(localErr.message);
+        if (!localOrder) {
           res.status(404).json({ error: 'Order not found.' });
           return;
         }
-        const currentStatus = existing.status || 'approved';
-        if (currentStatus !== 'pending') {
-          res.status(409).json({ error: `Order is already ${currentStatus}.` });
-          return;
+
+        let remoteData: Record<string, unknown> | null = null;
+        if (EXTERNAL_ADMIN_API_KEY && ADMIN_WEBHOOK_URL) {
+          const baseClean = ADMIN_WEBHOOK_URL.replace(/\/+$/, '');
+          const statusUrl = isSafeWebhookUrl(`${baseClean}/${encodeURIComponent(orderId)}`);
+          if (statusUrl) {
+            const resp = await fetch(statusUrl.toString(), {
+              method: 'GET',
+              headers: { 'x-api-key': EXTERNAL_ADMIN_API_KEY },
+              signal: AbortSignal.timeout(25000),
+            });
+            const text = await resp.text().catch(() => '');
+            if (!resp.ok) {
+              console.warn(`WebKino status GET failed — HTTP ${resp.status}: ${text.slice(0, 200)}`);
+            } else {
+              try {
+                const parsed = JSON.parse(text) as Record<string, unknown>;
+                remoteData = parsed;
+                const nested = (parsed.order && typeof parsed.order === 'object'
+                  ? (parsed.order as Record<string, unknown>)
+                  : parsed);
+                const rStatus = typeof nested.status === 'string' ? nested.status.toLowerCase() : '';
+                const rApproved = nested.approved;
+                const rNotes =
+                  typeof nested.admin_notes === 'string'
+                    ? nested.admin_notes
+                    : typeof nested.rejection_reason === 'string'
+                      ? nested.rejection_reason
+                      : null;
+
+                if ((localOrder.status || 'approved') === 'pending') {
+                  if (rApproved === true || rStatus === 'approved') {
+                    await processOrderApproval(orderId);
+                  } else if (rApproved === false || rStatus === 'rejected' || rStatus === 'cancelled') {
+                    await processOrderRejection(orderId, rNotes);
+                  }
+                }
+              } catch {
+                console.warn('WebKino status GET returned non-JSON body.');
+              }
+            }
+          }
         }
 
-        const nowIso = new Date().toISOString();
-        const { data: rejectedRow, error: rejErr } = await supabase!
-          .from('subscription_payments')
-          .update({
-            status: 'rejected',
-            rejection_reason: reason || null,
-            reviewed_at: nowIso,
-          })
-          .eq('id', orderId)
-          .eq('status', 'pending')
+        const { data: freshUser } = await supabase!
+          .from('app_users')
           .select('*')
-          .maybeSingle();
-        if (rejErr) throw new Error(rejErr.message);
-        if (!rejectedRow) {
-          res.status(409).json({ error: 'Order was already processed.' });
-          return;
-        }
-
+          .eq('id', req.appUser!.id)
+          .single();
+        const payments = await loadSubPayments(supabase!, req.appUser!.id);
         res.json({
-          ok: true,
-          order: {
-            id: rejectedRow.id,
-            status: 'rejected',
-            rejectionReason: rejectedRow.rejection_reason || null,
-            reviewedAt: nowIso,
-          },
+          subscription: computeSubscription((freshUser || req.appUser!) as AppUserRow, payments),
+          remote: remoteData,
         });
       } catch (err) {
-        res.status(500).json({ error: err instanceof Error ? err.message : 'Rejection error.' });
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Status check error.' });
       }
     }
   );

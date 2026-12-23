@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, Check, CheckCircle2, Copy, Lock, LogOut, ShieldCheck, Star, X } from 'lucide-react';
+import { ArrowRight, Check, CheckCircle2, Copy, Lock, LogOut, RefreshCw, ShieldCheck, Star, X } from 'lucide-react';
 import { useCountdown } from '../../hooks/useCountdown';
 import { translateMethod, useLanguage } from '../../i18n/LanguageContext';
 import { useAuth } from '../../store/AuthContext';
@@ -29,7 +29,7 @@ export function SubscriptionView({
   onContinue,
 }: SubscriptionViewProps) {
   const { lang, setLang, t } = useLanguage();
-  const { user, config, subscription, activateSubscription, dismissPricingGate, logout } = useAuth();
+  const { user, config, subscription, activateSubscription, checkOrderStatus, dismissPricingGate, logout } = useAuth();
 
   const [checkoutPlan, setCheckoutPlan] = useState<PlanId | null>(initialPlan);
   const [method, setMethod] = useState<SubscriptionPayMethod>('bKash');
@@ -37,6 +37,7 @@ export function SubscriptionView({
   const [transactionId, setTransactionId] = useState('');
   const [payerPhone, setPayerPhone] = useState('');
   const [copiedMethod, setCopiedMethod] = useState<SubscriptionPayMethod | null>(null);
+  const [checkingOrderId, setCheckingOrderId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -614,9 +615,25 @@ export function SubscriptionView({
                     <td className="px-4 py-3 text-xs font-mono text-[#231F6B]">{p.transactionId}</td>
                     <td className="px-4 py-3 text-xs">
                       {st === 'pending' ? (
-                        <span className="inline-flex px-2 py-0.5 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] font-semibold">
-                          {lang === 'bn' ? 'অপেক্ষমান' : 'Pending'}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex px-2 py-0.5 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] font-semibold">
+                            {lang === 'bn' ? 'অপেক্ষমান' : 'Pending'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={checkingOrderId === p.id}
+                            onClick={async () => {
+                              setCheckingOrderId(p.id);
+                              await checkOrderStatus(p.id);
+                              setCheckingOrderId(null);
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E5E7F0] text-[10px] font-medium text-[#231F6B] hover:bg-[#F8F8FC] cursor-pointer disabled:opacity-50"
+                            title={lang === 'bn' ? 'স্ট্যাটাস যাচাই করুন' : 'Check status'}
+                          >
+                            <RefreshCw className={`h-2.5 w-2.5 ${checkingOrderId === p.id ? 'animate-spin' : ''}`} />
+                            {lang === 'bn' ? 'চেক' : 'Check'}
+                          </button>
+                        </div>
                       ) : st === 'rejected' ? (
                         <div>
                           <span className="inline-flex px-2 py-0.5 rounded-full bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] font-semibold">
