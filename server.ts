@@ -1,0 +1,1613 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { createServer as createViteServer } from 'vite';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+const FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || 'student-management-8d0f9').trim();
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
+const SUPABASE_SECRET_KEY = (
+  process.env.SUPABASE_SECRET_KEY ||
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  ''
+).trim();
+const EXTERNAL_ADMIN_API_KEY = (process.env.EXTERNAL_ADMIN_API_KEY || '').trim();
+const ADMIN_WEBHOOK_URL = (process.env.ADMIN_WEBHOOK_URL || '').trim();
+
+const TRIAL_DAYS = 15;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_STUDENT_PHOTO_BYTES = 1 * 1024 * 1024;
+const ALLOWED_IMAGE_DATA_URL = /^data:image\/(jpeg|png|webp|gif);base64,([A-Za-z0-9+/=]+)$/;
+
+const supabase: SupabaseClient | null =
+  SUPABASE_URL && SUPABASE_SECRET_KEY && SUPABASE_URL.startsWith('https://')
+    ? createClient(SUPABASE_URL, SUPABASE_SECRET_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+type PlanId = 'starter' | 'popular' | 'unlimited';
+type PayMethod = 'bKash' | 'Nagad' | 'Bank' | 'Card';
+type CoachingPayMethod = 'Cash' | 'bKash' | 'Nagad' | 'Bank';
+
+const PLAN_CONFIG: Record<PlanId, { days: number; amount: number; currency: string; maxStudents: number | null }> = {
+  starter: { days: 30, amount: 100, currency: 'BDT', maxStudents: 50 },
+  popular: { days: 90, amount: 300, currency: 'BDT', maxStudents: 100 },
+  unlimited: { days: 365, amount: 699, currency: 'BDT', maxStudents: null },
+};
+
+const TRIAL_MAX_STUDENTS = 50;
+
+function normalizePlanId(raw: unknown): PlanId | null {
+  if (raw === 'starter' || raw === 'popular' || raw === 'unlimited') return raw;
+  if (raw === 'monthly') return 'starter';
+  if (raw === 'quarterly') return 'popular';
+  if (raw === 'yearly') return 'unlimited';
+  return null;
+}
+
+const VALID_SUB_METHODS = new Set<PayMethod>(['bKash', 'Nagad', 'Bank', 'Card']);
+const VALID_COACHING_METHODS = new Set<CoachingPayMethod>(['Cash', 'bKash', 'Nagad', 'Bank']);
+
+interface AppUserRow {
+  id: string;
+  name: string;
+  email: string;
+  avatar: string | null;
+  provider: 'email' | 'google';
+  created_at: string;
+  trial_ends_at: string;
+  subscription_ends_at: string | null;
+  active_plan: PlanId | null;
+}
+
+interface SubPaymentRow {
+  id: string;
+  user_id: string;
+  plan: PlanId;
+  amount: number;
+  currency: string;
+  method: PayMethod;
+  transaction_id: string;
+  payer_phone: string | null;
+  period_start: string;
+  period_end: string;
+  status?: 'pending' | 'approved' | 'rejected';
+  rejection_reason?: string | null;
+  reviewed_at?: string | null;
+  created_at: string;
+}
+
+interface VerifiedFirebaseToken {
+  uid: string;
+  email: string;
+  name: string;
+  picture?: string;
+  provider: 'email' | 'google';
+}
+
+// --- Firebase ID token cryptographic verification (no IAM / service account required) ---
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedCerts: Record<string, string> = {};
+let certsExpiresAt = 0;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (Date.now() < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  const res = await fetch(GOOGLE_CERTS_URL);
+  if (!res.ok) {
+    throw new Error('Could not fetch Firebase signing certificates.');
+  }
+  const cc = res.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cc);
+  const ttlSec = maxAgeMatch ? Math.min(Number(maxAgeMatch[1]), 21600) : 3600;
+  cachedCerts = (await res.json()) as Record<string, string>;
+  certsExpiresAt = Date.now() + ttlSec * 1000;
+  return cachedCerts;
+}
+
+function b64UrlDecodeToBuffer(str: string): Buffer {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64');
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseToken> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) throw new Error('Malformed token.');
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(b64UrlDecodeToBuffer(headerB64).toString('utf-8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Invalid token algorithm.');
+  }
+
+  const certs = await getFirebasePublicCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    throw new Error('Unknown signing key.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const valid = verifier.verify(certPem, b64UrlDecodeToBuffer(sigB64));
+  if (!valid) {
+    throw new Error('Invalid token signature.');
+  }
+
+  const payload = JSON.parse(b64UrlDecodeToBuffer(payloadB64).toString('utf-8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    name?: string;
+    picture?: string;
+    firebase?: { sign_in_provider?: string };
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) throw new Error('Token audience mismatch.');
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error('Token issuer mismatch.');
+  }
+  if (!payload.sub || payload.sub.length > 128) throw new Error('Missing token subject.');
+  if (!payload.exp || payload.exp <= nowSec) throw new Error('Token expired.');
+  if (!payload.iat || payload.iat > nowSec + 300) throw new Error('Invalid token issue time.');
+
+  const email = (payload.email || '').trim().toLowerCase();
+  const provider: 'email' | 'google' =
+    payload.firebase?.sign_in_provider === 'google.com' ? 'google' : 'email';
+
+  return {
+    uid: payload.sub,
+    email,
+    name: (payload.name || email.split('@')[0] || 'User').slice(0, 80),
+    picture: payload.picture && payload.picture.startsWith('https://') ? payload.picture : undefined,
+    provider,
+  };
+}
+
+function uid(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function formatMonthLabel(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  if (!y || !m) return monthKey;
+  return new Date(y, m - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+}
+
+function validateStudentPhoto(photo: unknown): { ok: boolean; value?: string | null; error?: string } {
+  if (photo === undefined) return { ok: true };
+  if (photo === null || photo === '') return { ok: true, value: null };
+  if (typeof photo !== 'string') {
+    return { ok: false, error: 'Invalid student photo format.' };
+  }
+  if (photo.startsWith('data:')) {
+    const match = ALLOWED_IMAGE_DATA_URL.exec(photo);
+    if (!match) {
+      return { ok: false, error: 'Student photo must be a JPG, PNG, WebP, or GIF image.' };
+    }
+    if (Buffer.byteLength(match[2], 'base64') > MAX_STUDENT_PHOTO_BYTES) {
+      return { ok: false, error: 'Student photo must be 1 MB or smaller.' };
+    }
+    return { ok: true, value: photo };
+  }
+  if (photo.startsWith('https://') && photo.length <= 2048) {
+    return { ok: true, value: photo };
+  }
+  return { ok: false, error: 'Invalid student photo URL.' };
+}
+
+function computeSubscription(user: AppUserRow, payments: SubPaymentRow[]) {
+  const now = Date.now();
+  const trialEndsMs = new Date(user.trial_ends_at).getTime();
+  const subEndsMs = user.subscription_ends_at ? new Date(user.subscription_ends_at).getTime() : 0;
+  const isSubscribed = subEndsMs > now;
+  const isTrialActive = !isSubscribed && trialEndsMs > now;
+  const isLocked = !isSubscribed && !isTrialActive;
+
+  const targetEndsMs = isSubscribed ? subEndsMs : trialEndsMs;
+  const daysRemaining = isLocked ? 0 : Math.max(0, Math.ceil((targetEndsMs - now) / DAY_MS));
+
+  const normalizedPlan = normalizePlanId(user.active_plan);
+  const maxStudents = isSubscribed
+    ? normalizedPlan
+      ? PLAN_CONFIG[normalizedPlan].maxStudents
+      : TRIAL_MAX_STUDENTS
+    : isTrialActive
+      ? TRIAL_MAX_STUDENTS
+      : 0;
+
+  return {
+    status: isSubscribed ? 'active' : isTrialActive ? 'trial' : 'expired',
+    isLocked,
+    isSubscribed,
+    isTrialActive,
+    trialDaysTotal: TRIAL_DAYS,
+    trialEndsAt: user.trial_ends_at,
+    subscriptionEndsAt: user.subscription_ends_at,
+    activePlan: isSubscribed ? normalizedPlan : null,
+    maxStudents,
+    daysRemaining,
+    payments: payments.map((p) => ({
+      id: p.id,
+      plan: normalizePlanId(p.plan) || 'starter',
+      amount: p.amount,
+      currency: p.currency,
+      method: p.method,
+      transactionId: p.transaction_id,
+      payerPhone: p.payer_phone || undefined,
+      periodStart: p.period_start,
+      periodEnd: p.period_end,
+      status: p.status || 'approved',
+      rejectionReason: p.rejection_reason || undefined,
+      reviewedAt: p.reviewed_at || undefined,
+      createdAt: p.created_at,
+    })),
+  };
+}
+
+function toPublicUser(user: AppUserRow) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    avatar: user.avatar || undefined,
+    provider: user.provider,
+    createdAt: user.created_at,
+  };
+}
+
+async function ensureAppUser(client: SupabaseClient, fb: VerifiedFirebaseToken): Promise<AppUserRow> {
+  const { data: existing, error: readErr } = await client
+    .from('app_users')
+    .select('*')
+    .eq('id', fb.uid)
+    .maybeSingle();
+
+  if (readErr) throw new Error(readErr.message);
+  if (existing) return existing as AppUserRow;
+
+  const now = new Date();
+  const trialEnds = new Date(now.getTime() + TRIAL_DAYS * DAY_MS);
+  const newRow = {
+    id: fb.uid,
+    name: fb.name,
+    email: fb.email,
+    avatar: fb.picture || null,
+    provider: fb.provider,
+    created_at: now.toISOString(),
+    trial_ends_at: trialEnds.toISOString(),
+    subscription_ends_at: null,
+    active_plan: null,
+  };
+
+  const { data: inserted, error: insertErr } = await client
+    .from('app_users')
+    .insert(newRow)
+    .select('*')
+    .single();
+  if (insertErr) throw new Error(insertErr.message);
+
+  // Initialize coaching settings row for the new owner
+  await client.from('coaching_settings').upsert({
+    owner_id: fb.uid,
+    center_name: `${fb.name} Coaching Center`,
+    tagline: 'Focused Academic Coaching & Tuition Care',
+    owner_name: fb.name,
+    address: '',
+    phone: '',
+    email: fb.email,
+    currency_symbol: '৳',
+    currency_code: 'BDT',
+    student_counter: 0,
+    receipt_counter: 0,
+  });
+
+  return inserted as AppUserRow;
+}
+
+async function loadSubPayments(client: SupabaseClient, userId: string): Promise<SubPaymentRow[]> {
+  const { data, error } = await client
+    .from('subscription_payments')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(25);
+  if (error) return [];
+  return (data || []) as SubPaymentRow[];
+}
+
+interface AuthedRequest extends Request {
+  fbUser?: VerifiedFirebaseToken;
+  appUser?: AppUserRow;
+}
+
+function requireSupabase(_req: Request, res: Response, next: NextFunction) {
+  if (!supabase) {
+    res.status(503).json({
+      error:
+        'Supabase is not configured on the server yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in AI Studio Settings → Secrets.',
+      code: 'SUPABASE_NOT_CONFIGURED',
+    });
+    return;
+  }
+  next();
+}
+
+async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  try {
+    const token = header.slice(7).trim();
+    req.fbUser = await verifyFirebaseIdToken(token);
+    req.appUser = await ensureAppUser(supabase!, req.fbUser);
+    next();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Invalid session.';
+    res.status(401).json({ error: msg });
+  }
+}
+
+async function requireActiveAccess(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.appUser) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const payments = await loadSubPayments(supabase!, req.appUser.id);
+  const sub = computeSubscription(req.appUser, payments);
+  if (sub.isLocked) {
+    res.status(402).json({
+      error: 'Subscription expired. An active subscription is required to use this feature.',
+      subscription: sub,
+    });
+    return;
+  }
+  next();
+}
+
+function timingSafeKeyEqual(provided: string, expected: string): boolean {
+  const hashA = crypto.createHash('sha256').update(provided).digest();
+  const hashB = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function requireExternalAdminApiKey(req: Request, res: Response, next: NextFunction) {
+  if (!EXTERNAL_ADMIN_API_KEY) {
+    res.status(503).json({
+      error: 'External admin API key is not configured. Set EXTERNAL_ADMIN_API_KEY in Secrets.',
+      code: 'ADMIN_API_NOT_CONFIGURED',
+    });
+    return;
+  }
+  const headerKey = req.headers['x-api-key'];
+  const authHeader = req.headers.authorization;
+  let provided = '';
+  if (typeof headerKey === 'string' && headerKey.trim()) {
+    provided = headerKey.trim();
+  } else if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    provided = authHeader.slice(7).trim();
+  }
+  if (!provided || !timingSafeKeyEqual(provided, EXTERNAL_ADMIN_API_KEY)) {
+    res.status(401).json({ error: 'Invalid or missing API key.' });
+    return;
+  }
+  next();
+}
+
+function isSafeWebhookUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('169.254.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function notifyAdminWebhook(payload: Record<string, unknown>) {
+  if (!ADMIN_WEBHOOK_URL) return;
+  const safeUrl = isSafeWebhookUrl(ADMIN_WEBHOOK_URL);
+  if (!safeUrl) return;
+  try {
+    await fetch(safeUrl.toString(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(EXTERNAL_ADMIN_API_KEY ? { 'x-api-key': EXTERNAL_ADMIN_API_KEY } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    console.warn('Admin webhook notification failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '4mb' }));
+
+  app.get('/api/config', (_req, res) => {
+    res.json({
+      supabaseConfigured: Boolean(supabase),
+      firebaseProjectId: FIREBASE_PROJECT_ID,
+      trialDays: TRIAL_DAYS,
+      approvalRequired: Boolean(EXTERNAL_ADMIN_API_KEY),
+      plans: PLAN_CONFIG,
+    });
+  });
+
+  app.get('/api/me', requireSupabase, requireFirebaseAuth, async (req: AuthedRequest, res) => {
+    try {
+      const payments = await loadSubPayments(supabase!, req.appUser!.id);
+      res.json({
+        user: toPublicUser(req.appUser!),
+        subscription: computeSubscription(req.appUser!, payments),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Database error.' });
+    }
+  });
+
+  app.post(
+    '/api/subscription/activate',
+    requireSupabase,
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res) => {
+      const planRaw = req.body?.plan;
+      const methodRaw = req.body?.method;
+      const transactionId =
+        typeof req.body?.transactionId === 'string' ? req.body.transactionId.trim().slice(0, 80) : '';
+      const payerPhone =
+        typeof req.body?.payerPhone === 'string' ? req.body.payerPhone.trim().slice(0, 24) : null;
+
+      const planId = normalizePlanId(planRaw);
+      if (!planId) {
+        res.status(400).json({ error: 'Please select a valid subscription plan.' });
+        return;
+      }
+      if (!VALID_SUB_METHODS.has(methodRaw)) {
+        res.status(400).json({ error: 'Please select a valid payment method.' });
+        return;
+      }
+      const method: PayMethod = methodRaw;
+      if (transactionId.length < 4) {
+        res.status(400).json({ error: 'Please enter a valid transaction ID (at least 4 characters).' });
+        return;
+      }
+
+      try {
+        // Guard against reusing an existing transaction ID across all accounts
+        const { data: dup } = await supabase!
+          .from('subscription_payments')
+          .select('id')
+          .ilike('transaction_id', transactionId)
+          .limit(1);
+        if (dup && dup.length > 0) {
+          res.status(409).json({ error: 'This transaction ID has already been used.' });
+          return;
+        }
+
+        const plan = PLAN_CONFIG[planId];
+        const now = Date.now();
+        const nowIso = new Date(now).toISOString();
+        const needsApproval = Boolean(EXTERNAL_ADMIN_API_KEY);
+        const currentEndsMs = req.appUser!.subscription_ends_at
+          ? new Date(req.appUser!.subscription_ends_at).getTime()
+          : 0;
+        const startMs = Math.max(now, currentEndsMs);
+        const endMs = startMs + plan.days * DAY_MS;
+
+        const paymentRow = {
+          id: uid('subpay'),
+          user_id: req.appUser!.id,
+          plan: planId,
+          amount: plan.amount,
+          currency: plan.currency,
+          method,
+          transaction_id: transactionId,
+          payer_phone: payerPhone || null,
+          period_start: new Date(startMs).toISOString(),
+          period_end: new Date(endMs).toISOString(),
+          status: needsApproval ? 'pending' : 'approved',
+          created_at: nowIso,
+        };
+
+        const { error: payErr } = await supabase!.from('subscription_payments').insert(paymentRow);
+        if (payErr) {
+          if (payErr.code === '23505') {
+            res.status(409).json({ error: 'This transaction ID has already been used.' });
+            return;
+          }
+          throw new Error(payErr.message);
+        }
+
+        if (needsApproval) {
+          // Notify connected Admin Panel without exposing secrets to the client
+          void notifyAdminWebhook({
+            source: 'student-management-system',
+            event: 'subscription_order.created',
+            order: {
+              id: paymentRow.id,
+              userId: req.appUser!.id,
+              userName: req.appUser!.name,
+              userEmail: req.appUser!.email,
+              plan: planId,
+              days: plan.days,
+              amount: plan.amount,
+              currency: plan.currency,
+              method,
+              transactionId,
+              payerPhone: payerPhone || null,
+              status: 'pending',
+              createdAt: nowIso,
+            },
+          });
+
+          const payments = await loadSubPayments(supabase!, req.appUser!.id);
+          res.json({
+            orderStatus: 'pending',
+            subscription: computeSubscription(req.appUser!, payments),
+          });
+          return;
+        }
+
+        const { data: updatedUser, error: updErr } = await supabase!
+          .from('app_users')
+          .update({
+            subscription_ends_at: paymentRow.period_end,
+            active_plan: planId,
+          })
+          .eq('id', req.appUser!.id)
+          .select('*')
+          .single();
+        if (updErr) throw new Error(updErr.message);
+
+        const payments = await loadSubPayments(supabase!, req.appUser!.id);
+        res.json({
+          orderStatus: 'approved',
+          subscription: computeSubscription(updatedUser as AppUserRow, payments),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Subscription error.' });
+      }
+    }
+  );
+
+  // --- External Admin Panel Order Sync & Approval API (protected by EXTERNAL_ADMIN_API_KEY) ---
+  app.get('/api/admin/orders', requireSupabase, requireExternalAdminApiKey, async (req, res) => {
+    try {
+      const statusFilter =
+        typeof req.query.status === 'string' &&
+        ['pending', 'approved', 'rejected'].includes(req.query.status)
+          ? req.query.status
+          : null;
+
+      let query = supabase!
+        .from('subscription_payments')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (statusFilter) {
+        query = query.eq('status', statusFilter);
+      }
+      const { data: orders, error: ordErr } = await query;
+      if (ordErr) throw new Error(ordErr.message);
+
+      const userIds = Array.from(new Set((orders || []).map((o) => o.user_id)));
+      const userMap = new Map<string, { name: string; email: string }>();
+      if (userIds.length > 0) {
+        const { data: users } = await supabase!
+          .from('app_users')
+          .select('id, name, email')
+          .in('id', userIds);
+        for (const u of users || []) {
+          userMap.set(u.id, { name: u.name, email: u.email });
+        }
+      }
+
+      res.json({
+        source: 'student-management-system',
+        orders: (orders || []).map((o) => {
+          const u = userMap.get(o.user_id);
+          return {
+            id: o.id,
+            source: 'student-management-system',
+            userId: o.user_id,
+            userName: u?.name || 'Unknown',
+            userEmail: u?.email || '',
+            plan: normalizePlanId(o.plan) || o.plan,
+            amount: o.amount,
+            currency: o.currency,
+            method: o.method,
+            transactionId: o.transaction_id,
+            payerPhone: o.payer_phone || null,
+            status: o.status || 'approved',
+            rejectionReason: o.rejection_reason || null,
+            periodStart: o.period_start,
+            periodEnd: o.period_end,
+            reviewedAt: o.reviewed_at || null,
+            createdAt: o.created_at,
+          };
+        }),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load orders.' });
+    }
+  });
+
+  app.post(
+    '/api/admin/orders/:id/approve',
+    requireSupabase,
+    requireExternalAdminApiKey,
+    async (req, res) => {
+      const orderId = String(req.params.id || '').trim();
+      if (!orderId) {
+        res.status(400).json({ error: 'Order ID is required.' });
+        return;
+      }
+      try {
+        const { data: existing, error: fetchErr } = await supabase!
+          .from('subscription_payments')
+          .select('*')
+          .eq('id', orderId)
+          .maybeSingle();
+        if (fetchErr) throw new Error(fetchErr.message);
+        if (!existing) {
+          res.status(404).json({ error: 'Order not found.' });
+          return;
+        }
+        const currentStatus = existing.status || 'approved';
+        if (currentStatus !== 'pending') {
+          res.status(409).json({ error: `Order is already ${currentStatus}.` });
+          return;
+        }
+
+        const planId = normalizePlanId(existing.plan);
+        if (!planId) {
+          res.status(400).json({ error: 'Invalid plan on order.' });
+          return;
+        }
+        const plan = PLAN_CONFIG[planId];
+
+        const { data: userRow, error: userErr } = await supabase!
+          .from('app_users')
+          .select('*')
+          .eq('id', existing.user_id)
+          .maybeSingle();
+        if (userErr) throw new Error(userErr.message);
+        if (!userRow) {
+          res.status(404).json({ error: 'User account not found.' });
+          return;
+        }
+
+        const now = Date.now();
+        const nowIso = new Date(now).toISOString();
+        const curEndsMs = userRow.subscription_ends_at
+          ? new Date(userRow.subscription_ends_at).getTime()
+          : 0;
+        const startMs = Math.max(now, curEndsMs);
+        const endMs = startMs + plan.days * DAY_MS;
+        const periodStart = new Date(startMs).toISOString();
+        const periodEnd = new Date(endMs).toISOString();
+
+        // Atomic transition from pending -> approved so double-clicks cannot extend twice
+        const { data: approvedRow, error: approveErr } = await supabase!
+          .from('subscription_payments')
+          .update({
+            status: 'approved',
+            period_start: periodStart,
+            period_end: periodEnd,
+            reviewed_at: nowIso,
+            rejection_reason: null,
+          })
+          .eq('id', orderId)
+          .eq('status', 'pending')
+          .select('*')
+          .maybeSingle();
+        if (approveErr) throw new Error(approveErr.message);
+        if (!approvedRow) {
+          res.status(409).json({ error: 'Order was already processed.' });
+          return;
+        }
+
+        const { error: updUserErr } = await supabase!
+          .from('app_users')
+          .update({
+            subscription_ends_at: periodEnd,
+            active_plan: planId,
+          })
+          .eq('id', existing.user_id);
+        if (updUserErr) throw new Error(updUserErr.message);
+
+        res.json({
+          ok: true,
+          order: {
+            id: approvedRow.id,
+            status: 'approved',
+            plan: planId,
+            periodStart,
+            periodEnd,
+            reviewedAt: nowIso,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Approval error.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/orders/:id/reject',
+    requireSupabase,
+    requireExternalAdminApiKey,
+    async (req, res) => {
+      const orderId = String(req.params.id || '').trim();
+      const reason =
+        typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : null;
+      if (!orderId) {
+        res.status(400).json({ error: 'Order ID is required.' });
+        return;
+      }
+      try {
+        const { data: existing, error: fetchErr } = await supabase!
+          .from('subscription_payments')
+          .select('id, status')
+          .eq('id', orderId)
+          .maybeSingle();
+        if (fetchErr) throw new Error(fetchErr.message);
+        if (!existing) {
+          res.status(404).json({ error: 'Order not found.' });
+          return;
+        }
+        const currentStatus = existing.status || 'approved';
+        if (currentStatus !== 'pending') {
+          res.status(409).json({ error: `Order is already ${currentStatus}.` });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const { data: rejectedRow, error: rejErr } = await supabase!
+          .from('subscription_payments')
+          .update({
+            status: 'rejected',
+            rejection_reason: reason || null,
+            reviewed_at: nowIso,
+          })
+          .eq('id', orderId)
+          .eq('status', 'pending')
+          .select('*')
+          .maybeSingle();
+        if (rejErr) throw new Error(rejErr.message);
+        if (!rejectedRow) {
+          res.status(409).json({ error: 'Order was already processed.' });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          order: {
+            id: rejectedRow.id,
+            status: 'rejected',
+            rejectionReason: rejectedRow.rejection_reason || null,
+            reviewedAt: nowIso,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Rejection error.' });
+      }
+    }
+  );
+
+  // --- Protected Coaching Data Routes (Firebase Auth + Active Trial/Subscription + Supabase) ---
+  app.get(
+    '/api/coaching/data',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      try {
+        const [settingsRes, batchesRes, studentsRes, feesRes, paymentsRes, expensesRes] =
+          await Promise.all([
+            supabase!.from('coaching_settings').select('*').eq('owner_id', ownerId).maybeSingle(),
+            supabase!.from('coaching_batches').select('*').eq('owner_id', ownerId).order('created_at', { ascending: false }).limit(500),
+            supabase!.from('coaching_students').select('*').eq('owner_id', ownerId).order('created_at', { ascending: false }).limit(1000),
+            supabase!.from('coaching_monthly_fees').select('*').eq('owner_id', ownerId).order('month_key', { ascending: false }).limit(3000),
+            supabase!.from('coaching_payments').select('*').eq('owner_id', ownerId).order('created_at', { ascending: false }).limit(4000),
+            supabase!.from('coaching_expenses').select('*').eq('owner_id', ownerId).order('date', { ascending: false }).limit(1000),
+          ]);
+
+        const firstErr =
+          settingsRes.error ||
+          batchesRes.error ||
+          studentsRes.error ||
+          feesRes.error ||
+          paymentsRes.error ||
+          expensesRes.error;
+        if (firstErr) throw new Error(firstErr.message);
+
+        const sRow = settingsRes.data;
+        res.json({
+          batches: (batchesRes.data || []).map((b) => ({
+            id: b.id,
+            ownerId: b.owner_id,
+            name: b.name,
+            classGrade: b.class_grade,
+            subject: b.subject,
+            teacherName: b.teacher_name || undefined,
+            schedule: b.schedule || undefined,
+            monthlyFee: b.monthly_fee,
+            createdAt: b.created_at,
+          })),
+          students: (studentsRes.data || []).map((s) => ({
+            id: s.id,
+            ownerId: s.owner_id,
+            studentCode: s.student_code,
+            name: s.name,
+            photo: s.photo || undefined,
+            phone: s.phone,
+            guardianName: s.guardian_name,
+            guardianPhone: s.guardian_phone,
+            address: s.address,
+            schoolName: s.school_name || undefined,
+            classGrade: s.class_grade,
+            batchId: s.batch_id,
+            subject: s.subject,
+            monthlyFee: s.monthly_fee,
+            admissionDate: s.admission_date,
+            status: s.status,
+            createdAt: s.created_at,
+          })),
+          monthlyFees: (feesRes.data || []).map((f) => ({
+            id: f.id,
+            ownerId: f.owner_id,
+            studentId: f.student_id,
+            batchId: f.batch_id,
+            monthKey: f.month_key,
+            monthLabel: f.month_label,
+            feeAmount: f.fee_amount,
+            createdAt: f.created_at,
+          })),
+          payments: (paymentsRes.data || []).map((p) => ({
+            id: p.id,
+            ownerId: p.owner_id,
+            receiptNumber: p.receipt_number,
+            monthlyFeeId: p.monthly_fee_id,
+            studentId: p.student_id,
+            monthKey: p.month_key,
+            amount: p.amount,
+            method: p.method,
+            transactionId: p.transaction_id || undefined,
+            paymentDate: p.payment_date,
+            notes: p.notes || undefined,
+            createdAt: p.created_at,
+          })),
+          expenses: (expensesRes.data || []).map((e) => ({
+            id: e.id,
+            ownerId: e.owner_id,
+            title: e.title,
+            category: e.category,
+            amount: e.amount,
+            date: e.date,
+            notes: e.notes || undefined,
+            createdAt: e.created_at,
+          })),
+          settings: sRow
+            ? {
+                ownerId,
+                centerName: sRow.center_name,
+                tagline: sRow.tagline,
+                ownerName: sRow.owner_name,
+                address: sRow.address,
+                phone: sRow.phone,
+                email: sRow.email,
+                currencySymbol: sRow.currency_symbol,
+                currencyCode: sRow.currency_code,
+              }
+            : {
+                ownerId,
+                centerName: `${req.appUser!.name} Coaching Center`,
+                tagline: 'Focused Academic Coaching & Tuition Care',
+                ownerName: req.appUser!.name,
+                address: '',
+                phone: '',
+                email: req.appUser!.email,
+                currencySymbol: '৳',
+                currencyCode: 'BDT',
+              },
+          counters: {
+            student: sRow?.student_counter || 0,
+            receipt: sRow?.receipt_counter || 0,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load data.' });
+      }
+    }
+  );
+
+  // Students CRUD
+  app.post(
+    '/api/coaching/students',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const body = req.body || {};
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 32) : '';
+      if (!name || !phone) {
+        res.status(400).json({ error: 'Student name and phone number are required.' });
+        return;
+      }
+
+      const photoCheck = validateStudentPhoto(body.photo);
+      if (!photoCheck.ok) {
+        res.status(400).json({ error: photoCheck.error });
+        return;
+      }
+
+      try {
+        // Enforce student limit for active trial or subscription plan
+        const subPayments = await loadSubPayments(supabase!, ownerId);
+        const sub = computeSubscription(req.appUser!, subPayments);
+        if (sub.maxStudents !== null) {
+          const { count: currentCount, error: countErr } = await supabase!
+            .from('coaching_students')
+            .select('id', { count: 'exact', head: true })
+            .eq('owner_id', ownerId);
+          if (countErr) throw new Error(countErr.message);
+          if ((currentCount || 0) >= sub.maxStudents) {
+            res.status(403).json({
+              error: `আপনার বর্তমান প্ল্যানে সর্বোচ্চ ${sub.maxStudents} জন শিক্ষার্থী যুক্ত করা যাবে। আরও শিক্ষার্থী যোগ করতে সাবস্ক্রিপশন আপগ্রেড করুন।`,
+              code: 'STUDENT_LIMIT_REACHED',
+            });
+            return;
+          }
+        }
+
+        const { data: settingsRow } = await supabase!
+          .from('coaching_settings')
+          .select('student_counter')
+          .eq('owner_id', ownerId)
+          .maybeSingle();
+        const nextNum = (settingsRow?.student_counter || 0) + 1;
+        const studentCode = `CC-${new Date().getFullYear()}-${String(nextNum).padStart(4, '0')}`;
+        const studentId = uid('cs');
+        const today = new Date().toISOString().slice(0, 10);
+        const monthlyFee = Math.max(0, Math.round(Number(body.monthlyFee) || 0));
+        const status = body.status === 'inactive' ? 'inactive' : 'active';
+        const batchId = typeof body.batchId === 'string' ? body.batchId.slice(0, 80) : '';
+
+        const studentRow = {
+          id: studentId,
+          owner_id: ownerId,
+          student_code: studentCode,
+          name,
+          photo: photoCheck.value ?? null,
+          phone,
+          guardian_name: typeof body.guardianName === 'string' ? body.guardianName.trim().slice(0, 120) : '',
+          guardian_phone: typeof body.guardianPhone === 'string' ? body.guardianPhone.trim().slice(0, 32) : '',
+          address: typeof body.address === 'string' ? body.address.trim().slice(0, 240) : '',
+          school_name: typeof body.schoolName === 'string' && body.schoolName.trim() ? body.schoolName.trim().slice(0, 120) : null,
+          class_grade: typeof body.classGrade === 'string' ? body.classGrade.trim().slice(0, 60) : '',
+          batch_id: batchId,
+          subject: typeof body.subject === 'string' ? body.subject.trim().slice(0, 120) : '',
+          monthly_fee: monthlyFee,
+          admission_date: typeof body.admissionDate === 'string' && body.admissionDate ? body.admissionDate.slice(0, 10) : today,
+          status,
+          created_at: today,
+        };
+
+        const { error: insErr } = await supabase!.from('coaching_students').insert(studentRow);
+        if (insErr) throw new Error(insErr.message);
+
+        await supabase!
+          .from('coaching_settings')
+          .update({ student_counter: nextNum, updated_at: new Date().toISOString() })
+          .eq('owner_id', ownerId);
+
+        let autoFee = null;
+        if (status === 'active') {
+          const monthKey = new Date().toISOString().slice(0, 7);
+          const feeRow = {
+            id: `mf-${studentId}-${monthKey}`,
+            owner_id: ownerId,
+            student_id: studentId,
+            batch_id: batchId,
+            month_key: monthKey,
+            month_label: formatMonthLabel(monthKey),
+            fee_amount: monthlyFee,
+            created_at: today,
+          };
+          const { error: feeErr } = await supabase!.from('coaching_monthly_fees').insert(feeRow);
+          if (!feeErr) {
+            autoFee = {
+              id: feeRow.id,
+              ownerId,
+              studentId,
+              batchId,
+              monthKey,
+              monthLabel: feeRow.month_label,
+              feeAmount: monthlyFee,
+              createdAt: today,
+            };
+          }
+        }
+
+        res.status(201).json({
+          student: {
+            id: studentRow.id,
+            ownerId,
+            studentCode,
+            name: studentRow.name,
+            photo: studentRow.photo || undefined,
+            phone: studentRow.phone,
+            guardianName: studentRow.guardian_name,
+            guardianPhone: studentRow.guardian_phone,
+            address: studentRow.address,
+            schoolName: studentRow.school_name || undefined,
+            classGrade: studentRow.class_grade,
+            batchId: studentRow.batch_id,
+            subject: studentRow.subject,
+            monthlyFee: studentRow.monthly_fee,
+            admissionDate: studentRow.admission_date,
+            status: studentRow.status,
+            createdAt: studentRow.created_at,
+          },
+          autoFee,
+          studentCounter: nextNum,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create student.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/coaching/students/:id',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const studentId = req.params.id;
+      const body = req.body || {};
+
+      const photoCheck = validateStudentPhoto(body.photo);
+      if (!photoCheck.ok) {
+        res.status(400).json({ error: photoCheck.error });
+        return;
+      }
+
+      const patch: Record<string, unknown> = {};
+      if (typeof body.name === 'string') patch.name = body.name.trim().slice(0, 120);
+      if (body.photo !== undefined) patch.photo = photoCheck.value ?? null;
+      if (typeof body.phone === 'string') patch.phone = body.phone.trim().slice(0, 32);
+      if (typeof body.guardianName === 'string') patch.guardian_name = body.guardianName.trim().slice(0, 120);
+      if (typeof body.guardianPhone === 'string') patch.guardian_phone = body.guardianPhone.trim().slice(0, 32);
+      if (typeof body.address === 'string') patch.address = body.address.trim().slice(0, 240);
+      if (body.schoolName !== undefined) patch.school_name = typeof body.schoolName === 'string' && body.schoolName.trim() ? body.schoolName.trim().slice(0, 120) : null;
+      if (typeof body.classGrade === 'string') patch.class_grade = body.classGrade.trim().slice(0, 60);
+      if (typeof body.batchId === 'string') patch.batch_id = body.batchId.slice(0, 80);
+      if (typeof body.subject === 'string') patch.subject = body.subject.trim().slice(0, 120);
+      if (body.monthlyFee !== undefined) patch.monthly_fee = Math.max(0, Math.round(Number(body.monthlyFee) || 0));
+      if (typeof body.admissionDate === 'string') patch.admission_date = body.admissionDate.slice(0, 10);
+      if (body.status === 'active' || body.status === 'inactive') patch.status = body.status;
+
+      try {
+        const { error } = await supabase!
+          .from('coaching_students')
+          .update(patch)
+          .eq('id', studentId)
+          .eq('owner_id', ownerId);
+        if (error) throw new Error(error.message);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update student.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/coaching/students/:id',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      try {
+        const { error } = await supabase!
+          .from('coaching_students')
+          .delete()
+          .eq('id', req.params.id)
+          .eq('owner_id', req.appUser!.id);
+        if (error) throw new Error(error.message);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete student.' });
+      }
+    }
+  );
+
+  // Batches CRUD
+  app.post(
+    '/api/coaching/batches',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const body = req.body || {};
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      if (!name) {
+        res.status(400).json({ error: 'Batch name is required.' });
+        return;
+      }
+      const row = {
+        id: uid('cb'),
+        owner_id: ownerId,
+        name,
+        class_grade: typeof body.classGrade === 'string' ? body.classGrade.trim().slice(0, 60) : '',
+        subject: typeof body.subject === 'string' ? body.subject.trim().slice(0, 120) : '',
+        teacher_name: typeof body.teacherName === 'string' && body.teacherName.trim() ? body.teacherName.trim().slice(0, 100) : null,
+        schedule: typeof body.schedule === 'string' && body.schedule.trim() ? body.schedule.trim().slice(0, 160) : null,
+        monthly_fee: Math.max(0, Math.round(Number(body.monthlyFee) || 0)),
+        created_at: new Date().toISOString().slice(0, 10),
+      };
+      try {
+        const { error } = await supabase!.from('coaching_batches').insert(row);
+        if (error) throw new Error(error.message);
+        res.status(201).json({
+          batch: {
+            id: row.id,
+            ownerId,
+            name: row.name,
+            classGrade: row.class_grade,
+            subject: row.subject,
+            teacherName: row.teacher_name || undefined,
+            schedule: row.schedule || undefined,
+            monthlyFee: row.monthly_fee,
+            createdAt: row.created_at,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create batch.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/coaching/batches/:id',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const body = req.body || {};
+      const patch: Record<string, unknown> = {};
+      if (typeof body.name === 'string') patch.name = body.name.trim().slice(0, 120);
+      if (typeof body.classGrade === 'string') patch.class_grade = body.classGrade.trim().slice(0, 60);
+      if (typeof body.subject === 'string') patch.subject = body.subject.trim().slice(0, 120);
+      if (body.teacherName !== undefined) patch.teacher_name = typeof body.teacherName === 'string' && body.teacherName.trim() ? body.teacherName.trim().slice(0, 100) : null;
+      if (body.schedule !== undefined) patch.schedule = typeof body.schedule === 'string' && body.schedule.trim() ? body.schedule.trim().slice(0, 160) : null;
+      if (body.monthlyFee !== undefined) patch.monthly_fee = Math.max(0, Math.round(Number(body.monthlyFee) || 0));
+
+      try {
+        const { error } = await supabase!
+          .from('coaching_batches')
+          .update(patch)
+          .eq('id', req.params.id)
+          .eq('owner_id', req.appUser!.id);
+        if (error) throw new Error(error.message);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update batch.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/coaching/batches/:id',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      try {
+        await supabase!
+          .from('coaching_students')
+          .update({ batch_id: '' })
+          .eq('owner_id', ownerId)
+          .eq('batch_id', req.params.id);
+        const { error } = await supabase!
+          .from('coaching_batches')
+          .delete()
+          .eq('id', req.params.id)
+          .eq('owner_id', ownerId);
+        if (error) throw new Error(error.message);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete batch.' });
+      }
+    }
+  );
+
+  // Generate Monthly Fees (unique per student + month)
+  app.post(
+    '/api/coaching/fees/generate',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const monthKey = typeof req.body?.monthKey === 'string' ? req.body.monthKey.trim() : '';
+      if (!/^\d{4}-\d{2}$/.test(monthKey)) {
+        res.status(400).json({ error: 'Invalid monthKey (expected YYYY-MM).' });
+        return;
+      }
+
+      try {
+        const [{ data: activeStudents, error: stuErr }, { data: existingFees, error: feeErr }] =
+          await Promise.all([
+            supabase!.from('coaching_students').select('id, batch_id, monthly_fee').eq('owner_id', ownerId).eq('status', 'active'),
+            supabase!.from('coaching_monthly_fees').select('student_id').eq('owner_id', ownerId).eq('month_key', monthKey),
+          ]);
+        if (stuErr) throw new Error(stuErr.message);
+        if (feeErr) throw new Error(feeErr.message);
+
+        const existingSet = new Set((existingFees || []).map((f) => f.student_id));
+        const today = new Date().toISOString().slice(0, 10);
+        const monthLabel = formatMonthLabel(monthKey);
+        const rowsToInsert = (activeStudents || [])
+          .filter((s) => !existingSet.has(s.id))
+          .map((s) => ({
+            id: `mf-${s.id}-${monthKey}`,
+            owner_id: ownerId,
+            student_id: s.id,
+            batch_id: s.batch_id || '',
+            month_key: monthKey,
+            month_label: monthLabel,
+            fee_amount: s.monthly_fee,
+            created_at: today,
+          }));
+
+        if (rowsToInsert.length > 0) {
+          const { error: insErr } = await supabase!.from('coaching_monthly_fees').insert(rowsToInsert);
+          if (insErr) throw new Error(insErr.message);
+        }
+
+        res.json({
+          created: rowsToInsert.length,
+          skipped: (activeStudents || []).length - rowsToInsert.length,
+          fees: rowsToInsert.map((f) => ({
+            id: f.id,
+            ownerId,
+            studentId: f.student_id,
+            batchId: f.batch_id,
+            monthKey: f.month_key,
+            monthLabel: f.month_label,
+            feeAmount: f.fee_amount,
+            createdAt: f.created_at,
+          })),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate fees.' });
+      }
+    }
+  );
+
+  // Record Fee Payment (server-side overpayment check + immutable append-only ledger)
+  app.post(
+    '/api/coaching/payments',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const body = req.body || {};
+      const amount = Math.round(Number(body.amount) || 0);
+      const methodRaw = body.method;
+      if (amount <= 0) {
+        res.status(400).json({ error: 'Payment amount must be greater than zero.' });
+        return;
+      }
+      if (!VALID_COACHING_METHODS.has(methodRaw)) {
+        res.status(400).json({ error: 'Invalid payment method.' });
+        return;
+      }
+
+      try {
+        let feeRow: {
+          id: string;
+          student_id: string;
+          batch_id: string;
+          month_key: string;
+          month_label: string;
+          fee_amount: number;
+          created_at: string;
+        } | null = null;
+        let createdFee = false;
+
+        if (typeof body.monthlyFeeId === 'string' && body.monthlyFeeId) {
+          const { data } = await supabase!
+            .from('coaching_monthly_fees')
+            .select('*')
+            .eq('id', body.monthlyFeeId)
+            .eq('owner_id', ownerId)
+            .maybeSingle();
+          feeRow = data;
+        } else if (typeof body.studentId === 'string' && typeof body.monthKey === 'string') {
+          const { data: existing } = await supabase!
+            .from('coaching_monthly_fees')
+            .select('*')
+            .eq('owner_id', ownerId)
+            .eq('student_id', body.studentId)
+            .eq('month_key', body.monthKey)
+            .maybeSingle();
+          if (existing) {
+            feeRow = existing;
+          } else {
+            const { data: student } = await supabase!
+              .from('coaching_students')
+              .select('id, batch_id, monthly_fee')
+              .eq('id', body.studentId)
+              .eq('owner_id', ownerId)
+              .maybeSingle();
+            if (!student) {
+              res.status(404).json({ error: 'Student not found.' });
+              return;
+            }
+            const today = new Date().toISOString().slice(0, 10);
+            const newFee = {
+              id: `mf-${student.id}-${body.monthKey}`,
+              owner_id: ownerId,
+              student_id: student.id,
+              batch_id: student.batch_id || '',
+              month_key: body.monthKey,
+              month_label: formatMonthLabel(body.monthKey),
+              fee_amount: student.monthly_fee,
+              created_at: today,
+            };
+            const { error: feeErr } = await supabase!.from('coaching_monthly_fees').insert(newFee);
+            if (feeErr) throw new Error(feeErr.message);
+            feeRow = newFee;
+            createdFee = true;
+          }
+        }
+
+        if (!feeRow) {
+          res.status(404).json({ error: 'Monthly fee record not found.' });
+          return;
+        }
+
+        const { data: existingPayments } = await supabase!
+          .from('coaching_payments')
+          .select('amount')
+          .eq('owner_id', ownerId)
+          .eq('monthly_fee_id', feeRow.id);
+        const paidSoFar = (existingPayments || []).reduce((sum, p) => sum + p.amount, 0);
+        const due = Math.max(0, feeRow.fee_amount - paidSoFar);
+        if (amount > due) {
+          res.status(400).json({ error: `Amount cannot exceed remaining due (${due}).` });
+          return;
+        }
+
+        const { data: settingsRow } = await supabase!
+          .from('coaching_settings')
+          .select('receipt_counter')
+          .eq('owner_id', ownerId)
+          .maybeSingle();
+        const nextRcp = (settingsRow?.receipt_counter || 0) + 1;
+        const receiptNumber = `CRCP-${new Date().getFullYear()}-${String(nextRcp).padStart(4, '0')}`;
+
+        const payRow = {
+          id: uid('cp'),
+          owner_id: ownerId,
+          receipt_number: receiptNumber,
+          monthly_fee_id: feeRow.id,
+          student_id: feeRow.student_id,
+          month_key: feeRow.month_key,
+          amount,
+          method: methodRaw as CoachingPayMethod,
+          transaction_id: typeof body.transactionId === 'string' && body.transactionId.trim() ? body.transactionId.trim().slice(0, 80) : null,
+          payment_date: typeof body.paymentDate === 'string' && body.paymentDate ? body.paymentDate.slice(0, 10) : new Date().toISOString().slice(0, 10),
+          notes: typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim().slice(0, 240) : null,
+          created_at: new Date().toISOString(),
+        };
+
+        const { error: payErr } = await supabase!.from('coaching_payments').insert(payRow);
+        if (payErr) throw new Error(payErr.message);
+
+        await supabase!
+          .from('coaching_settings')
+          .update({ receipt_counter: nextRcp, updated_at: new Date().toISOString() })
+          .eq('owner_id', ownerId);
+
+        res.status(201).json({
+          payment: {
+            id: payRow.id,
+            ownerId,
+            receiptNumber,
+            monthlyFeeId: payRow.monthly_fee_id,
+            studentId: payRow.student_id,
+            monthKey: payRow.month_key,
+            amount: payRow.amount,
+            method: payRow.method,
+            transactionId: payRow.transaction_id || undefined,
+            paymentDate: payRow.payment_date,
+            notes: payRow.notes || undefined,
+            createdAt: payRow.created_at,
+          },
+          createdFee: createdFee
+            ? {
+                id: feeRow.id,
+                ownerId,
+                studentId: feeRow.student_id,
+                batchId: feeRow.batch_id,
+                monthKey: feeRow.month_key,
+                monthLabel: feeRow.month_label,
+                feeAmount: feeRow.fee_amount,
+                createdAt: feeRow.created_at,
+              }
+            : null,
+          receiptCounter: nextRcp,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record payment.' });
+      }
+    }
+  );
+
+  // Expenses
+  app.post(
+    '/api/coaching/expenses',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const body = req.body || {};
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+      const amount = Math.round(Number(body.amount) || 0);
+      if (!title || amount <= 0) {
+        res.status(400).json({ error: 'Enter an expense title and positive amount.' });
+        return;
+      }
+      const row = {
+        id: uid('ce'),
+        owner_id: ownerId,
+        title,
+        category: typeof body.category === 'string' ? body.category.slice(0, 60) : 'Other',
+        amount,
+        date: typeof body.date === 'string' && body.date ? body.date.slice(0, 10) : new Date().toISOString().slice(0, 10),
+        notes: typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim().slice(0, 240) : null,
+        created_at: new Date().toISOString().slice(0, 10),
+      };
+      try {
+        const { error } = await supabase!.from('coaching_expenses').insert(row);
+        if (error) throw new Error(error.message);
+        res.status(201).json({
+          expense: {
+            id: row.id,
+            ownerId,
+            title: row.title,
+            category: row.category,
+            amount: row.amount,
+            date: row.date,
+            notes: row.notes || undefined,
+            createdAt: row.created_at,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save expense.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/coaching/expenses/:id',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      try {
+        const { error } = await supabase!
+          .from('coaching_expenses')
+          .delete()
+          .eq('id', req.params.id)
+          .eq('owner_id', req.appUser!.id);
+        if (error) throw new Error(error.message);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete expense.' });
+      }
+    }
+  );
+
+  // Settings
+  app.put(
+    '/api/coaching/settings',
+    requireSupabase,
+    requireFirebaseAuth,
+    requireActiveAccess,
+    async (req: AuthedRequest, res) => {
+      const ownerId = req.appUser!.id;
+      const body = req.body || {};
+      const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+      if (typeof body.centerName === 'string') patch.center_name = body.centerName.trim().slice(0, 120);
+      if (typeof body.tagline === 'string') patch.tagline = body.tagline.trim().slice(0, 180);
+      if (typeof body.ownerName === 'string') patch.owner_name = body.ownerName.trim().slice(0, 100);
+      if (typeof body.address === 'string') patch.address = body.address.trim().slice(0, 240);
+      if (typeof body.phone === 'string') patch.phone = body.phone.trim().slice(0, 32);
+      if (typeof body.email === 'string') patch.email = body.email.trim().slice(0, 160);
+      if (typeof body.currencySymbol === 'string') patch.currency_symbol = body.currencySymbol.trim().slice(0, 8);
+      if (typeof body.currencyCode === 'string') patch.currency_code = body.currencyCode.trim().slice(0, 8);
+
+      try {
+        const { error } = await supabase!
+          .from('coaching_settings')
+          .update(patch)
+          .eq('owner_id', ownerId);
+        if (error) throw new Error(error.message);
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update settings.' });
+      }
+    }
+  );
+
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`WebKino server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

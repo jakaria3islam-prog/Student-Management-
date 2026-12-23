@@ -1,0 +1,6 @@
+{
+  "name": "WebKino SMS",
+  "description": "WebKino Student Management System and Storefront platform featuring admissions, attendance, fees with payment verification, exams and GPA results, parent portal, ID cards, certificates, reports, and role-based access control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

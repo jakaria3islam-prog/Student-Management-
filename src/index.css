@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@theme {
+  --color-wk-indigo: #231F6B;
+  --color-wk-indigo-dark: #191650;
+  --color-wk-indigo-soft: #EFEFFA;
+  --color-wk-orange: #F25C05;
+  --color-wk-orange-dark: #D95104;
+  --color-wk-orange-soft: #FFF1E8;
+  --color-wk-bg: #F8F8FC;
+  --color-wk-surface: #FFFFFF;
+  --color-wk-ink: #141233;
+  --color-wk-muted: #5B5F7A;
+  --color-wk-line: #E5E7F0;
+  --font-sans: "Hind Siliguri", "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-wk-bg);
+  color: var(--color-wk-ink);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars for tables and sidebar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #CBD0E2;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #A5ACC6;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

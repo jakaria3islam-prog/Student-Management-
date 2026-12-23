@@ -1,0 +1,287 @@
+import React, { useEffect, useState } from 'react';
+import { Lock } from 'lucide-react';
+import { AuthScreen } from './components/auth/AuthScreen';
+import { SubscriptionView } from './components/auth/SubscriptionView';
+import { LandingPage } from './components/LandingPage';
+import { CoachingBatchesView } from './components/coaching/CoachingBatchesView';
+import { CoachingFinanceView } from './components/coaching/CoachingFinanceView';
+import { CoachingOverviewView } from './components/coaching/CoachingOverviewView';
+import { CoachingPaymentsView } from './components/coaching/CoachingPaymentsView';
+import { CoachingReportsView } from './components/coaching/CoachingReportsView';
+import { CoachingSettingsView } from './components/coaching/CoachingSettingsView';
+import { CoachingStudentsView } from './components/coaching/CoachingStudentsView';
+import { AcademicsView } from './components/AcademicsView';
+import { AdmissionsView } from './components/AdmissionsView';
+import { AttendanceView } from './components/AttendanceView';
+import { EcommerceView } from './components/EcommerceView';
+import { ExamsView } from './components/ExamsView';
+import { FeesView } from './components/FeesView';
+import { IdCardsView } from './components/IdCardsView';
+import { AppShell } from './components/Layout';
+import { NoticesView } from './components/NoticesView';
+import { OverviewView } from './components/OverviewView';
+import { ParentPortalView } from './components/ParentPortalView';
+import { ReportsView } from './components/ReportsView';
+import { RoutineView } from './components/RoutineView';
+import { SettingsView } from './components/SettingsView';
+import { StudentsView } from './components/StudentsView';
+import { TeachersView } from './components/TeachersView';
+import { LanguageProvider, useLanguage } from './i18n/LanguageContext';
+import { ToastContainer } from './components/ui/Primitives';
+import { AuthProvider, useAuth } from './store/AuthContext';
+import { CoachingProvider } from './store/CoachingContext';
+import { SmsProvider, useSms } from './store/SmsContext';
+import type { PlanId } from './types/auth';
+import type { NavSection } from './types/sms';
+import { canAccessNav, defaultNavForRole } from './utils/permissions';
+
+function AppContent({
+  initialPlan = null,
+  onClearPlan,
+}: {
+  initialPlan?: PlanId | null;
+  onClearPlan?: () => void;
+}) {
+  const { currentUser, toasts, dismissToast } = useSms();
+  const { subscription } = useAuth();
+  const { lang } = useLanguage();
+  const isLocked = Boolean(subscription?.isLocked);
+
+  const [section, setSection] = useState<NavSection>(() =>
+    subscription?.isLocked ? 'coaching-subscription' : defaultNavForRole(currentUser.role)
+  );
+  const [showLockModal, setShowLockModal] = useState(false);
+  const prevLockedRef = React.useRef(isLocked);
+
+  useEffect(() => {
+    if (isLocked) {
+      setSection('coaching-subscription');
+      if (!prevLockedRef.current) {
+        // Subscription/trial timer just hit 0 while using the app
+        setShowLockModal(true);
+      }
+    }
+    prevLockedRef.current = isLocked;
+  }, [isLocked]);
+
+  useEffect(() => {
+    if (isLocked) return;
+    if (!canAccessNav(currentUser.role, section)) {
+      setSection(defaultNavForRole(currentUser.role));
+    }
+  }, [currentUser.role, section, isLocked]);
+
+  const handleNavigate = (next: NavSection) => {
+    if (isLocked && next !== 'coaching-subscription') {
+      setShowLockModal(true);
+      return;
+    }
+    setSection(next);
+  };
+
+  const renderView = () => {
+    if (isLocked) {
+      return (
+        <SubscriptionView
+          locked={true}
+          standalone={false}
+          initialPlan={initialPlan}
+          onContinue={() => {
+            setShowLockModal(false);
+            onClearPlan?.();
+          }}
+        />
+      );
+    }
+
+    switch (section) {
+      case 'coaching-overview':
+        return <CoachingOverviewView onNavigate={handleNavigate} />;
+      case 'coaching-students':
+        return <CoachingStudentsView />;
+      case 'coaching-batches':
+        return <CoachingBatchesView />;
+      case 'coaching-payments':
+        return <CoachingPaymentsView key="c-pay" mode="payments" />;
+      case 'coaching-dues':
+        return <CoachingPaymentsView key="c-dues" mode="dues" />;
+      case 'coaching-finance':
+        return <CoachingFinanceView />;
+      case 'coaching-subscription':
+        return <SubscriptionView />;
+      case 'coaching-reports':
+        return <CoachingReportsView />;
+      case 'coaching-settings':
+        return <CoachingSettingsView />;
+      case 'overview':
+        return <OverviewView onNavigate={handleNavigate} />;
+      case 'students':
+        return <StudentsView />;
+      case 'admissions':
+        return <AdmissionsView />;
+      case 'teachers':
+        return <TeachersView />;
+      case 'academics':
+        return <AcademicsView key="classes" defaultTab="classes" />;
+      case 'subjects':
+        return <AcademicsView key="subjects" defaultTab="subjects" />;
+      case 'attendance':
+        return <AttendanceView />;
+      case 'fees':
+        return <FeesView />;
+      case 'exams':
+        return <ExamsView key="exams" defaultMode="exams" />;
+      case 'results':
+        return <ExamsView key="results" defaultMode="results" />;
+      case 'routine':
+        return <RoutineView />;
+      case 'notices':
+        return <NoticesView />;
+      case 'id-cards':
+        return <IdCardsView />;
+      case 'reports':
+        return <ReportsView />;
+      case 'parent-portal':
+        return <ParentPortalView />;
+      case 'settings':
+        return <SettingsView />;
+      case 'ecommerce':
+        return <EcommerceView />;
+      default:
+        return <CoachingOverviewView onNavigate={handleNavigate} />;
+    }
+  };
+
+  return (
+    <AppShell active={isLocked ? 'coaching-subscription' : section} onNavigate={handleNavigate}>
+      {renderView()}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+
+      {showLockModal && isLocked && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0B1020]/70 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl border border-[#FECACA] shadow-2xl overflow-hidden">
+            <div className="px-6 py-5 bg-[#FEF2F2] border-b border-[#FECACA] flex items-center gap-3">
+              <div className="h-10 w-10 rounded-xl bg-[#FEE2E2] text-[#DC2626] flex items-center justify-center shrink-0">
+                <Lock className="h-5 w-5" />
+              </div>
+              <h3 className="text-base font-bold text-[#991B1B]">
+                {lang === 'bn' ? 'সাবস্ক্রিপশন শেষ হয়েছে' : 'Subscription Ended'}
+              </h3>
+            </div>
+            <div className="p-6 space-y-5">
+              <p className="text-sm text-[#141233] leading-relaxed">
+                {lang === 'bn'
+                  ? 'আপনার সাবস্ক্রিপশন শেষ হয়েছে, আপনাকে সাবস্ক্রিপশন নিতে হবে। সাবস্ক্রিপশন না নেওয়া পর্যন্ত কোনো ফিচার কাজ করবে না।'
+                  : 'Your subscription has ended. You need to subscribe to continue. No features will work until you activate a subscription plan.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowLockModal(false);
+                  setSection('coaching-subscription');
+                }}
+                className="w-full py-3 rounded-xl bg-[#F25C05] hover:bg-[#D94E00] text-sm font-bold text-white transition-colors cursor-pointer"
+              >
+                {lang === 'bn' ? 'সাবস্ক্রিপশন নিন' : 'Subscribe Now'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </AppShell>
+  );
+}
+
+function AuthGate() {
+  const { ready, user, subscription, showPricingGate, dismissPricingGate } = useAuth();
+  const [authView, setAuthView] = useState<'landing' | 'auth'>('landing');
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [pendingPlan, setPendingPlan] = useState<PlanId | null>(null);
+  const wasLoggedInRef = React.useRef(false);
+
+  useEffect(() => {
+    if (user) {
+      wasLoggedInRef.current = true;
+    } else if (wasLoggedInRef.current) {
+      wasLoggedInRef.current = false;
+      setPendingPlan(null);
+      setAuthView('landing');
+    }
+  }, [user]);
+
+  if (!ready) {
+    return (
+      <div className="min-h-screen bg-[#0B1020] flex items-center justify-center">
+        <div className="h-8 w-8 rounded-full border-2 border-white/20 border-t-[#F25C05] animate-spin" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    if (authView === 'auth') {
+      return (
+        <AuthScreen
+          key={`${authMode}-${pendingPlan || 'none'}`}
+          initialMode={authMode}
+          selectedPlan={pendingPlan}
+          onBackHome={() => setAuthView('landing')}
+        />
+      );
+    }
+    return (
+      <LandingPage
+        onStartTrial={() => {
+          setPendingPlan(null);
+          setAuthMode('signup');
+          setAuthView('auth');
+        }}
+        onLoginClick={() => {
+          setPendingPlan(null);
+          setAuthMode('login');
+          setAuthView('auth');
+        }}
+        onSelectPlan={(planId) => {
+          setPendingPlan(planId);
+          setAuthMode('login');
+          setAuthView('auth');
+        }}
+      />
+    );
+  }
+
+  // If the user clicked a specific pricing plan on the landing page before logging in (and isn't expired)
+  if (!subscription?.isLocked && (pendingPlan || showPricingGate)) {
+    return (
+      <SubscriptionView
+        onboarding={true}
+        initialPlan={pendingPlan}
+        onContinue={() => {
+          setPendingPlan(null);
+          dismissPricingGate();
+        }}
+      />
+    );
+  }
+
+  return (
+    <SmsProvider>
+      <CoachingProvider>
+        <AppContent initialPlan={pendingPlan} onClearPlan={() => setPendingPlan(null)} />
+      </CoachingProvider>
+    </SmsProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <LanguageProvider>
+      <AuthProvider>
+        <AuthGate />
+      </AuthProvider>
+    </LanguageProvider>
+  );
+}

@@ -1,0 +1,57 @@
+import type { SmsDatabase } from '../types/sms';
+
+export function createInitialSeed(): SmsDatabase {
+  return {
+    users: [
+      {
+        id: 'usr-super',
+        name: 'Owner',
+        email: '',
+        role: 'super_admin',
+      },
+    ],
+    sessions: [],
+    departments: [],
+    classes: [],
+    sections: [],
+    subjects: [],
+    rooms: [],
+    guardians: [],
+    students: [],
+    teachers: [],
+    attendance: [],
+    teacherAttendance: [],
+    feeStructures: [],
+    invoices: [],
+    payments: [],
+    gradingRules: [],
+    exams: [],
+    marks: [],
+    timetables: [],
+    notices: [],
+    activityLogs: [],
+    settings: {
+      name: 'WebKino',
+      tagline: '',
+      address: '',
+      phone: '',
+      email: '',
+      website: '',
+      principalName: '',
+      currencySymbol: '৳',
+      currencyCode: 'BDT',
+      emailNotificationsEnabled: false,
+      smsNotificationsEnabled: false,
+      smsGatewaySenderId: '',
+    },
+    storeProducts: [],
+    storeOrders: [],
+    counters: {
+      student: 0,
+      admission: 0,
+      invoice: 0,
+      receipt: 0,
+      teacher: 0,
+    },
+  };
+}

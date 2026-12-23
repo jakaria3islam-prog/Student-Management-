@@ -1,0 +1,456 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  type User as FirebaseUser,
+} from 'firebase/auth';
+import { auth, googleProvider } from '../firebase';
+import { useLanguage } from '../i18n/LanguageContext';
+import type {
+  AuthConfig,
+  AuthUser,
+  PlanId,
+  SubscriptionPayMethod,
+  SubscriptionState,
+} from '../types/auth';
+
+const TRIAL_DAYS = 15;
+const TRIAL_MAX_STUDENTS = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_CONFIG: AuthConfig = {
+  googleEnabled: true,
+  googleClientId: null,
+  trialDays: TRIAL_DAYS,
+  plans: {
+    starter: { days: 30, amount: 100, currency: 'BDT', maxStudents: 50 },
+    popular: { days: 90, amount: 300, currency: 'BDT', maxStudents: 100 },
+    unlimited: { days: 365, amount: 699, currency: 'BDT', maxStudents: null },
+  },
+};
+
+interface AuthActionResult {
+  ok: boolean;
+  error?: string;
+  orderStatus?: 'pending' | 'approved' | 'rejected';
+}
+
+interface AuthContextValue {
+  ready: boolean;
+  config: AuthConfig;
+  supabaseReady: boolean;
+  user: AuthUser | null;
+  subscription: SubscriptionState | null;
+  showPricingGate: boolean;
+  dismissPricingGate: () => void;
+  openPricingGate: () => void;
+  signupWithEmail: (name: string, email: string, password: string) => Promise<AuthActionResult>;
+  loginWithEmail: (email: string, password: string) => Promise<AuthActionResult>;
+  loginWithGoogle: () => Promise<AuthActionResult>;
+  activateSubscription: (payload: {
+    plan: PlanId;
+    method: SubscriptionPayMethod;
+    transactionId: string;
+    payerPhone?: string;
+  }) => Promise<AuthActionResult>;
+  refreshSession: () => Promise<void>;
+  logout: () => Promise<void>;
+  authedFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+function mapFirebaseAuthError(error: unknown, lang: 'bn' | 'en'): string {
+  const code = (error as { code?: string })?.code || '';
+  if (lang === 'bn') {
+    switch (code) {
+      case 'auth/email-already-in-use':
+        return 'এই ইমেইল দিয়ে আগেই একটি অ্যাকাউন্ট তৈরি করা আছে।';
+      case 'auth/invalid-email':
+        return 'সঠিক ইমেইল ঠিকানা দিন।';
+      case 'auth/weak-password':
+        return 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।';
+      case 'auth/invalid-credential':
+      case 'auth/wrong-password':
+      case 'auth/user-not-found':
+        return 'ইমেইল অথবা পাসওয়ার্ড সঠিক নয়।';
+      case 'auth/popup-closed-by-user':
+        return 'Google লগইন পপআপ বন্ধ করা হয়েছে।';
+      case 'auth/popup-blocked':
+        return 'ব্রাউজার পপআপ ব্লক করেছে। পপআপ অনুমতি দিয়ে আবার চেষ্টা করুন।';
+      case 'auth/operation-not-allowed':
+        return 'Firebase Console-এ Google অথবা Email/Password লগইন চালু করা হয়নি।';
+      case 'auth/unauthorized-domain':
+        return 'Firebase Authentication → Settings → Authorized domains-এ এই সাইটের ডোমেইন যোগ করুন।';
+      case 'auth/too-many-requests':
+        return 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
+      case 'auth/network-request-failed':
+        return 'ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।';
+      default:
+        return error instanceof Error ? error.message : 'লগইন সম্পন্ন করা যায়নি।';
+    }
+  }
+  switch (code) {
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists.';
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/weak-password':
+      return 'Password must be at least 6 characters long.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Invalid email or password.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in popup was closed.';
+    case 'auth/popup-blocked':
+      return 'Popup was blocked by your browser. Please allow popups and try again.';
+    case 'auth/operation-not-allowed':
+      return 'Enable Google and Email/Password sign-in in your Firebase Console.';
+    case 'auth/unauthorized-domain':
+      return 'Add this domain to Firebase Authentication → Settings → Authorized domains.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/network-request-failed':
+      return 'Network error. Please check your connection.';
+    default:
+      return error instanceof Error ? error.message : 'Authentication failed.';
+  }
+}
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const { lang } = useLanguage();
+  const [ready, setReady] = useState(false);
+  const [config, setConfig] = useState<AuthConfig>(DEFAULT_CONFIG);
+  const [supabaseReady, setSupabaseReady] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
+  const [showPricingGate, setShowPricingGate] = useState(false);
+  const [serverBanner, setServerBanner] = useState<string | null>(null);
+
+  const dismissPricingGate = useCallback(() => {
+    setShowPricingGate(false);
+    if (user?.id) {
+      try {
+        sessionStorage.setItem(`wk_pricing_seen_${user.id}`, '1');
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+  }, [user?.id]);
+
+  const openPricingGate = useCallback(() => {
+    setShowPricingGate(true);
+  }, []);
+
+  useEffect(() => {
+    fetch('/api/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            supabaseConfigured?: boolean;
+            trialDays?: number;
+            approvalRequired?: boolean;
+            plans?: AuthConfig['plans'];
+          } | null
+        ) => {
+          if (!data) return;
+          setSupabaseReady(Boolean(data.supabaseConfigured));
+          setConfig((prev) => ({
+            ...prev,
+            trialDays: data.trialDays || TRIAL_DAYS,
+            approvalRequired: Boolean(data.approvalRequired),
+            plans: data.plans || prev.plans,
+          }));
+        }
+      )
+      .catch(() => {
+        // Keep defaults
+      });
+  }, []);
+
+  const authedFetch = useCallback(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const fbUser = auth.currentUser;
+    const headers = new Headers(init?.headers || {});
+    if (fbUser) {
+      const idToken = await fbUser.getIdToken();
+      headers.set('Authorization', `Bearer ${idToken}`);
+    }
+    if (init?.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    const res = await fetch(input, { ...init, headers });
+    if (res.status === 402) {
+      try {
+        const clone = res.clone();
+        const body = (await clone.json()) as { subscription?: SubscriptionState };
+        if (body?.subscription) {
+          setSubscription(body.subscription);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return res;
+  }, []);
+
+  const syncProfileFromServer = useCallback(
+    async (fbUser: FirebaseUser) => {
+      try {
+        const idToken = await fbUser.getIdToken();
+        const res = await fetch('/api/me', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const data = (await res.json()) as {
+          error?: string;
+          code?: string;
+          user?: AuthUser;
+          subscription?: SubscriptionState;
+        };
+        if (res.status === 503 && data.code === 'SUPABASE_NOT_CONFIGURED') {
+          setSupabaseReady(false);
+          setServerBanner(
+            lang === 'bn'
+              ? 'Supabase ডেটাবেস এখনো কনফিগার করা হয়নি। Settings → Secrets-এ SUPABASE_URL ও SUPABASE_SECRET_KEY যোগ করুন।'
+              : 'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in Settings → Secrets.'
+          );
+          setUser({
+            id: fbUser.uid,
+            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
+            email: fbUser.email || '',
+            avatar: fbUser.photoURL || undefined,
+            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
+              ? 'google'
+              : 'email',
+            createdAt: new Date().toISOString(),
+          });
+          setSubscription({
+            status: 'trial',
+            isLocked: false,
+            isSubscribed: false,
+            isTrialActive: true,
+            trialDaysTotal: TRIAL_DAYS,
+            trialEndsAt: new Date(Date.now() + TRIAL_DAYS * DAY_MS).toISOString(),
+            subscriptionEndsAt: null,
+            activePlan: null,
+            maxStudents: TRIAL_MAX_STUDENTS,
+            daysRemaining: TRIAL_DAYS,
+            payments: [],
+          });
+          return;
+        }
+        if (!res.ok || !data.user || !data.subscription) {
+          setServerBanner(
+            data.error ||
+              (lang === 'bn'
+                ? 'Supabase ডেটাবেস থেকে তথ্য লোড করা যায়নি। supabase/schema.sql চালানো হয়েছে কিনা যাচাই করুন।'
+                : 'Could not load profile from Supabase. Make sure supabase/schema.sql has been executed.')
+          );
+          setUser({
+            id: fbUser.uid,
+            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
+            email: fbUser.email || '',
+            avatar: fbUser.photoURL || undefined,
+            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
+              ? 'google'
+              : 'email',
+            createdAt: new Date().toISOString(),
+          });
+          setSubscription({
+            status: 'trial',
+            isLocked: false,
+            isSubscribed: false,
+            isTrialActive: true,
+            trialDaysTotal: TRIAL_DAYS,
+            trialEndsAt: new Date(Date.now() + TRIAL_DAYS * DAY_MS).toISOString(),
+            subscriptionEndsAt: null,
+            activePlan: null,
+            maxStudents: TRIAL_MAX_STUDENTS,
+            daysRemaining: TRIAL_DAYS,
+            payments: [],
+          });
+          return;
+        }
+        setSupabaseReady(true);
+        setServerBanner(null);
+        setUser(data.user);
+        setSubscription(data.subscription);
+      } catch {
+        setServerBanner(
+          lang === 'bn'
+            ? 'সার্ভারের সাথে সংযোগ করা যায়নি।'
+            : 'Could not connect to the backend server.'
+        );
+      }
+    },
+    [lang]
+  );
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setUser(null);
+        setSubscription(null);
+        setShowPricingGate(false);
+        setServerBanner(null);
+        setReady(true);
+        return;
+      }
+      await syncProfileFromServer(fbUser);
+      setShowPricingGate(false);
+      setReady(true);
+    });
+    return unsubscribe;
+  }, [syncProfileFromServer]);
+
+  // Real-time expiry lock: flips isLocked immediately when 15-day trial or subscription hits 0
+  useEffect(() => {
+    if (!subscription || subscription.isLocked) return;
+    const targetIso = subscription.isSubscribed
+      ? subscription.subscriptionEndsAt
+      : subscription.trialEndsAt;
+    if (!targetIso) return;
+    const targetMs = new Date(targetIso).getTime();
+
+    const checkExpiry = () => {
+      if (Date.now() >= targetMs) {
+        setSubscription((prev) =>
+          prev && !prev.isLocked
+            ? {
+                ...prev,
+                status: 'expired',
+                isLocked: true,
+                isSubscribed: false,
+                isTrialActive: false,
+                activePlan: null,
+                maxStudents: 0,
+                daysRemaining: 0,
+              }
+            : prev
+        );
+      }
+    };
+
+    checkExpiry();
+    const timer = setInterval(checkExpiry, 1000);
+    return () => clearInterval(timer);
+  }, [subscription?.isLocked, subscription?.isSubscribed, subscription?.subscriptionEndsAt, subscription?.trialEndsAt]);
+
+  const refreshSession = useCallback(async () => {
+    if (!auth.currentUser) return;
+    await syncProfileFromServer(auth.currentUser);
+  }, [syncProfileFromServer]);
+
+  const signupWithEmail: AuthContextValue['signupWithEmail'] = async (name, email, password) => {
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      if (name.trim()) {
+        await updateProfile(cred.user, { displayName: name.trim().slice(0, 80) });
+      }
+      setShowPricingGate(false);
+      await syncProfileFromServer(cred.user);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err, lang) };
+    }
+  };
+
+  const loginWithEmail: AuthContextValue['loginWithEmail'] = async (email, password) => {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      setShowPricingGate(false);
+      await syncProfileFromServer(cred.user);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err, lang) };
+    }
+  };
+
+  const loginWithGoogle: AuthContextValue['loginWithGoogle'] = async () => {
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      setShowPricingGate(false);
+      await syncProfileFromServer(cred.user);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err, lang) };
+    }
+  };
+
+  const activateSubscription: AuthContextValue['activateSubscription'] = async (payload) => {
+    try {
+      const res = await authedFetch('/api/subscription/activate', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        orderStatus?: 'pending' | 'approved' | 'rejected';
+        subscription?: SubscriptionState;
+      };
+      if (!res.ok || !data.subscription) {
+        return { ok: false, error: data.error || 'Activation failed.' };
+      }
+      setSubscription(data.subscription);
+      return { ok: true, orderStatus: data.orderStatus || 'approved' };
+    } catch {
+      return { ok: false, error: lang === 'bn' ? 'নেটওয়ার্ক সমস্যা। আবার চেষ্টা করুন।' : 'Network error.' };
+    }
+  };
+
+  const logout = async () => {
+    const prevUid = user?.id;
+    await signOut(auth);
+    if (prevUid) {
+      try {
+        sessionStorage.removeItem(`wk_pricing_seen_${prevUid}`);
+      } catch {
+        // ignore
+      }
+    }
+    setUser(null);
+    setSubscription(null);
+    setShowPricingGate(false);
+    setServerBanner(null);
+  };
+
+  return (
+    <AuthContext.Provider
+      value={{
+        ready,
+        config,
+        supabaseReady,
+        user,
+        subscription,
+        showPricingGate,
+        dismissPricingGate,
+        openPricingGate,
+        signupWithEmail,
+        loginWithEmail,
+        loginWithGoogle,
+        activateSubscription,
+        refreshSession,
+        logout,
+        authedFetch,
+      }}
+    >
+      {serverBanner && user && (
+        <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:max-w-md z-50 bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl px-4 py-3 text-xs shadow-lg leading-relaxed">
+          {serverBanner}
+        </div>
+      )}
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}
