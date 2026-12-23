@@ -55,6 +55,7 @@ interface AuthContextValue {
     plan: PlanId;
     method: SubscriptionPayMethod;
     transactionId: string;
+    payerName?: string;
     payerPhone?: string;
   }) => Promise<AuthActionResult>;
   refreshSession: () => Promise<void>;

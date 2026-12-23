@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, CheckCircle2, Lock, LogOut, ShieldCheck, Star, X } from 'lucide-react';
+import { ArrowRight, Check, CheckCircle2, Copy, Lock, LogOut, ShieldCheck, Star, X } from 'lucide-react';
 import { useCountdown } from '../../hooks/useCountdown';
 import { translateMethod, useLanguage } from '../../i18n/LanguageContext';
 import { useAuth } from '../../store/AuthContext';
@@ -7,7 +7,11 @@ import type { PlanId, SubscriptionPayMethod } from '../../types/auth';
 import { inputCls, labelCls, primaryBtnCls } from '../ui/Primitives';
 import { PLAN_CARDS } from './planCards';
 
-const PAY_METHODS: SubscriptionPayMethod[] = ['bKash', 'Nagad', 'Bank', 'Card'];
+const PAY_METHODS: SubscriptionPayMethod[] = ['bKash', 'Nagad'];
+const PAYMENT_NUMBERS: Record<SubscriptionPayMethod, string> = {
+  bKash: '01780766171',
+  Nagad: '01611759052',
+};
 
 interface SubscriptionViewProps {
   locked?: boolean;
@@ -29,8 +33,10 @@ export function SubscriptionView({
 
   const [checkoutPlan, setCheckoutPlan] = useState<PlanId | null>(initialPlan);
   const [method, setMethod] = useState<SubscriptionPayMethod>('bKash');
+  const [payerName, setPayerName] = useState('');
   const [transactionId, setTransactionId] = useState('');
   const [payerPhone, setPayerPhone] = useState('');
+  const [copiedMethod, setCopiedMethod] = useState<SubscriptionPayMethod | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -51,8 +57,17 @@ export function SubscriptionView({
     return lang === 'bn' ? found.titleBn : found.titleEn;
   };
 
-  const methodLabel = (m: SubscriptionPayMethod) =>
-    m === 'Card' ? t('cardMethod') : translateMethod(m, lang);
+  const methodLabel = (m: SubscriptionPayMethod) => translateMethod(m, lang);
+
+  const handleCopyNumber = async (m: SubscriptionPayMethod) => {
+    try {
+      await navigator.clipboard.writeText(PAYMENT_NUMBERS[m]);
+      setCopiedMethod(m);
+      setTimeout(() => setCopiedMethod((prev) => (prev === m ? null : prev)), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const formatDate = (iso: string | null) => {
     if (!iso) return '—';
@@ -77,6 +92,7 @@ export function SubscriptionView({
     const res = await activateSubscription({
       plan: checkoutPlan,
       method,
+      payerName: payerName.trim(),
       transactionId: transactionId.trim(),
       payerPhone: payerPhone.trim() || undefined,
     });
@@ -91,6 +107,7 @@ export function SubscriptionView({
             : 'Order submitted! Your subscription and countdown timer will start once approved by admin.'
           : t('subscriptionActivatedMsg')
       );
+      setPayerName('');
       setTransactionId('');
       setPayerPhone('');
       setTimeout(() => {
@@ -219,7 +236,6 @@ export function SubscriptionView({
         </div>
 
         <form onSubmit={handleActivate} className="p-6 space-y-4">
-          <p className="text-xs text-[#5B5F7A] leading-relaxed">{t('paymentInstructions')}</p>
           {config.approvalRequired && (
             <p className="text-[11px] text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-3 py-2 leading-relaxed">
               {lang === 'bn'
@@ -228,19 +244,88 @@ export function SubscriptionView({
             </p>
           )}
 
+          {/* bKash / Nagad Selector */}
           <div>
-            <label className={labelCls}>{t('method')}</label>
-            <select
-              value={method}
-              onChange={(e) => setMethod(e.target.value as SubscriptionPayMethod)}
-              className={inputCls}
+            <label className={labelCls}>{lang === 'bn' ? 'পেমেন্ট মাধ্যম নির্বাচন করুন' : 'Select Payment Method'}</label>
+            <div className="grid grid-cols-2 gap-2.5">
+              {PAY_METHODS.map((m) => {
+                const selected = method === m;
+                const isBkash = m === 'bKash';
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setMethod(m)}
+                    className={`rounded-xl border-2 px-3 py-2.5 text-center transition-all cursor-pointer ${
+                      selected
+                        ? isBkash
+                          ? 'border-[#E2136E] bg-[#FDF2F8] text-[#9D174D]'
+                          : 'border-[#F25C05] bg-[#FFF7ED] text-[#9A3412]'
+                        : 'border-[#E5E7F0] bg-white text-[#5B5F7A] hover:border-[#CBD0E2]'
+                    }`}
+                  >
+                    <p className="text-sm font-bold">{methodLabel(m)}</p>
+                    <p className="text-[11px] font-mono tabular-nums mt-0.5">{PAYMENT_NUMBERS[m]}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Highlighted Selected Number Box + Copy Button */}
+          <div
+            className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+              method === 'bKash'
+                ? 'bg-[#FDF2F8] border-[#FBCFE8]'
+                : 'bg-[#FFF7ED] border-[#FED7AA]'
+            }`}
+          >
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium text-[#5B5F7A]">
+                {lang === 'bn'
+                  ? `নিচের ${methodLabel(method)} নম্বরে ৳${plans[checkoutPlan].amount.toLocaleString()} সেন্ড মানি করুন:`
+                  : `Send Money ৳${plans[checkoutPlan].amount.toLocaleString()} to this ${methodLabel(method)} number:`}
+              </p>
+              <p
+                className={`text-lg font-extrabold font-mono tracking-wide tabular-nums mt-0.5 ${
+                  method === 'bKash' ? 'text-[#BE185D]' : 'text-[#C2410C]'
+                }`}
+              >
+                {PAYMENT_NUMBERS[method]}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleCopyNumber(method)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E5E7F0] text-xs font-semibold text-[#141233] hover:bg-[#F8F8FC] shrink-0 cursor-pointer"
             >
-              {PAY_METHODS.map((m) => (
-                <option key={m} value={m}>
-                  {methodLabel(m)}
-                </option>
-              ))}
-            </select>
+              {copiedMethod === method ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-[#15803D]" />
+                  <span className="text-[#15803D]">{lang === 'bn' ? 'কপি হয়েছে' : 'Copied'}</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  <span>{lang === 'bn' ? 'কপি' : 'Copy'}</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Payer Name Box */}
+          <div>
+            <label className={labelCls}>{lang === 'bn' ? 'আপনার নাম *' : 'Your Name *'}</label>
+            <input
+              type="text"
+              required
+              minLength={2}
+              maxLength={80}
+              value={payerName}
+              onChange={(e) => setPayerName(e.target.value)}
+              placeholder={lang === 'bn' ? 'যেমন: রহিম উদ্দিন' : 'e.g. Rahim Uddin'}
+              className={inputCls}
+            />
           </div>
 
           <div>
@@ -258,9 +343,11 @@ export function SubscriptionView({
           </div>
 
           <div>
-            <label className={labelCls}>{t('payerPhone')}</label>
+            <label className={labelCls}>{t('payerPhone')} *</label>
             <input
-              type="text"
+              type="tel"
+              required
+              minLength={6}
               maxLength={24}
               value={payerPhone}
               onChange={(e) => setPayerPhone(e.target.value)}

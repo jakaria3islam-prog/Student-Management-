@@ -290,7 +290,7 @@ const DICT = {
   daysAccess: { bn: 'দিনের পূর্ণ অ্যাক্সেস', en: 'days full access' },
   bestValue: { bn: 'জনপ্রিয়', en: 'Popular' },
   saveMost: { bn: 'সর্বোচ্চ সাশ্রয়', en: 'Best Value' },
-  payerPhone: { bn: 'প্রেরক নম্বর (ঐচ্ছিক)', en: 'Sender Phone (Optional)' },
+  payerPhone: { bn: 'যে নম্বর দিয়ে টাকা পাঠিয়েছেন', en: 'Number You Sent Money From' },
   activateSubscriptionBtn: { bn: 'সাবস্ক্রিপশন চালু করুন', en: 'Activate Subscription' },
   subscriptionActivatedMsg: {
     bn: 'সাবস্ক্রিপশন সফলভাবে চালু হয়েছে! এখন সব ফিচার ব্যবহার করতে পারবেন।',

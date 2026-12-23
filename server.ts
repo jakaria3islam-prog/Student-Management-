@@ -51,7 +51,7 @@ function normalizePlanId(raw: unknown): PlanId | null {
   return null;
 }
 
-const VALID_SUB_METHODS = new Set<PayMethod>(['bKash', 'Nagad', 'Bank', 'Card']);
+const VALID_SUB_METHODS = new Set<PayMethod>(['bKash', 'Nagad']);
 const VALID_COACHING_METHODS = new Set<CoachingPayMethod>(['Cash', 'bKash', 'Nagad', 'Bank']);
 
 interface AppUserRow {
@@ -74,6 +74,7 @@ interface SubPaymentRow {
   currency: string;
   method: PayMethod;
   transaction_id: string;
+  payer_name?: string | null;
   payer_phone: string | null;
   period_start: string;
   period_end: string;
@@ -249,6 +250,7 @@ function computeSubscription(user: AppUserRow, payments: SubPaymentRow[]) {
       currency: p.currency,
       method: p.method,
       transactionId: p.transaction_id,
+      payerName: p.payer_name || undefined,
       payerPhone: p.payer_phone || undefined,
       periodStart: p.period_start,
       periodEnd: p.period_end,
@@ -438,9 +440,12 @@ function isSafeWebhookUrl(raw: string): URL | null {
 async function notifyAdminWebhook(payload: Record<string, unknown>) {
   if (!ADMIN_WEBHOOK_URL) return;
   const safeUrl = isSafeWebhookUrl(ADMIN_WEBHOOK_URL);
-  if (!safeUrl) return;
+  if (!safeUrl) {
+    console.warn('Admin webhook skipped: ADMIN_WEBHOOK_URL must be a valid public http/https URL.');
+    return;
+  }
   try {
-    await fetch(safeUrl.toString(), {
+    const resp = await fetch(safeUrl.toString(), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -449,6 +454,11 @@ async function notifyAdminWebhook(payload: Record<string, unknown>) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(8000),
     });
+    if (!resp.ok) {
+      console.warn(`Admin webhook failed with HTTP ${resp.status}`);
+    } else {
+      console.log(`Admin webhook delivered (HTTP ${resp.status})`);
+    }
   } catch (err) {
     console.warn('Admin webhook notification failed:', err instanceof Error ? err.message : err);
   }
@@ -489,6 +499,8 @@ async function startServer() {
       const methodRaw = req.body?.method;
       const transactionId =
         typeof req.body?.transactionId === 'string' ? req.body.transactionId.trim().slice(0, 80) : '';
+      const payerName =
+        typeof req.body?.payerName === 'string' ? req.body.payerName.trim().slice(0, 80) : '';
       const payerPhone =
         typeof req.body?.payerPhone === 'string' ? req.body.payerPhone.trim().slice(0, 24) : null;
 
@@ -498,10 +510,18 @@ async function startServer() {
         return;
       }
       if (!VALID_SUB_METHODS.has(methodRaw)) {
-        res.status(400).json({ error: 'Please select a valid payment method.' });
+        res.status(400).json({ error: 'Only bKash and Nagad payments are accepted.' });
         return;
       }
       const method: PayMethod = methodRaw;
+      if (payerName.length < 2) {
+        res.status(400).json({ error: 'Please enter your name.' });
+        return;
+      }
+      if (!payerPhone || payerPhone.length < 6) {
+        res.status(400).json({ error: 'Please enter the phone number you sent money from.' });
+        return;
+      }
       if (transactionId.length < 4) {
         res.status(400).json({ error: 'Please enter a valid transaction ID (at least 4 characters).' });
         return;
@@ -529,7 +549,7 @@ async function startServer() {
         const startMs = Math.max(now, currentEndsMs);
         const endMs = startMs + plan.days * DAY_MS;
 
-        const paymentRow = {
+        const baseRow = {
           id: uid('subpay'),
           user_id: req.appUser!.id,
           plan: planId,
@@ -544,7 +564,14 @@ async function startServer() {
           created_at: nowIso,
         };
 
-        const { error: payErr } = await supabase!.from('subscription_payments').insert(paymentRow);
+        let { error: payErr } = await supabase!
+          .from('subscription_payments')
+          .insert({ ...baseRow, payer_name: payerName });
+        // Backward compatibility if payer_name column hasn't been added via SQL migration yet
+        if (payErr && payErr.code === '42703') {
+          const retry = await supabase!.from('subscription_payments').insert(baseRow);
+          payErr = retry.error;
+        }
         if (payErr) {
           if (payErr.code === '23505') {
             res.status(409).json({ error: 'This transaction ID has already been used.' });
@@ -553,28 +580,29 @@ async function startServer() {
           throw new Error(payErr.message);
         }
 
-        if (needsApproval) {
-          // Notify connected Admin Panel without exposing secrets to the client
-          void notifyAdminWebhook({
-            source: 'student-management-system',
-            event: 'subscription_order.created',
-            order: {
-              id: paymentRow.id,
-              userId: req.appUser!.id,
-              userName: req.appUser!.name,
-              userEmail: req.appUser!.email,
-              plan: planId,
-              days: plan.days,
-              amount: plan.amount,
-              currency: plan.currency,
-              method,
-              transactionId,
-              payerPhone: payerPhone || null,
-              status: 'pending',
-              createdAt: nowIso,
-            },
-          });
+        // Notify connected Admin Panel whenever ADMIN_WEBHOOK_URL is configured (without exposing secrets)
+        void notifyAdminWebhook({
+          source: 'student-management-system',
+          event: 'subscription_order.created',
+          order: {
+            id: baseRow.id,
+            userId: req.appUser!.id,
+            userName: req.appUser!.name,
+            userEmail: req.appUser!.email,
+            payerName,
+            plan: planId,
+            days: plan.days,
+            amount: plan.amount,
+            currency: plan.currency,
+            method,
+            transactionId,
+            payerPhone: payerPhone || null,
+            status: baseRow.status,
+            createdAt: nowIso,
+          },
+        });
 
+        if (needsApproval) {
           const payments = await loadSubPayments(supabase!, req.appUser!.id);
           res.json({
             orderStatus: 'pending',
@@ -586,7 +614,7 @@ async function startServer() {
         const { data: updatedUser, error: updErr } = await supabase!
           .from('app_users')
           .update({
-            subscription_ends_at: paymentRow.period_end,
+            subscription_ends_at: baseRow.period_end,
             active_plan: planId,
           })
           .eq('id', req.appUser!.id)
@@ -647,6 +675,7 @@ async function startServer() {
             userId: o.user_id,
             userName: u?.name || 'Unknown',
             userEmail: u?.email || '',
+            payerName: o.payer_name || u?.name || 'Unknown',
             plan: normalizePlanId(o.plan) || o.plan,
             amount: o.amount,
             currency: o.currency,

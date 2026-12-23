@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS public.subscription_payments (
   currency text NOT NULL DEFAULT 'BDT',
   method text NOT NULL CHECK (method IN ('bKash', 'Nagad', 'Bank', 'Card')),
   transaction_id text NOT NULL,
+  payer_name text,
   payer_phone text,
   period_start timestamptz NOT NULL,
   period_end timestamptz NOT NULL,

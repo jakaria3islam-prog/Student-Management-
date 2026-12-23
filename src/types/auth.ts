@@ -1,5 +1,5 @@
 export type PlanId = 'starter' | 'popular' | 'unlimited';
-export type SubscriptionPayMethod = 'bKash' | 'Nagad' | 'Bank' | 'Card';
+export type SubscriptionPayMethod = 'bKash' | 'Nagad';
 export type SubscriptionOrderStatus = 'pending' | 'approved' | 'rejected';
 
 export interface AuthUser {
@@ -18,6 +18,7 @@ export interface SubscriptionPaymentRecord {
   currency: string;
   method: SubscriptionPayMethod;
   transactionId: string;
+  payerName?: string;
   payerPhone?: string;
   periodStart: string;
   periodEnd: string;
