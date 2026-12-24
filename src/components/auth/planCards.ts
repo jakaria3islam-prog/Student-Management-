@@ -32,7 +32,7 @@ export const PLAN_CARDS: CardSpec[] = [
     durationBn: '/ ১ মাস',
     durationEn: '/ 1 month',
     featuresBn: [
-      'সর্বোচ্চ ৫০ জন শিক্ষার্থী যুক্ত করার সুবিধা',
+      'সর্বোচ্চ ১০০ জন শিক্ষার্থী যুক্ত করার সুবিধা',
       'সম্পূর্ণ ব্যাচ ম্যানেজমেন্ট সিস্টেম',
       'মাসিক ফি ও আংশিক পেমেন্ট ট্র্যাকিং',
       'বকেয়া ফি (Due) তালিকা ও স্বয়ংক্রিয় হিসাব',
@@ -42,7 +42,7 @@ export const PLAN_CARDS: CardSpec[] = [
       'বাংলা ও ইংরেজি দুই ভাষায় ব্যবহার',
     ],
     featuresEn: [
-      'Add up to 50 active students',
+      'Add up to 100 active students',
       'Complete batch management system',
       'Monthly fee & partial payment tracking',
       'Automatic due balance calculation',
@@ -66,10 +66,10 @@ export const PLAN_CARDS: CardSpec[] = [
     titleEn: 'FULL ACCESS',
     descBn: 'মাঝারি কোচিং সেন্টারের জন্য সেরা পছন্দ ও বাড়তি ধারণক্ষমতা।',
     descEn: 'Built for active coaching centers managing larger batches.',
-    durationBn: '/ ৩ মাস',
-    durationEn: '/ 3 months',
+    durationBn: '/ ৬ মাস',
+    durationEn: '/ 6 months',
     featuresBn: [
-      'সর্বোচ্চ ১০০ জন শিক্ষার্থী যুক্ত করার সুবিধা',
+      'সর্বোচ্চ ২৫০ জন শিক্ষার্থী যুক্ত করার সুবিধা',
       'আনলিমিটেড ব্যাচ ও বিষয় পরিচালনা',
       'মাসিক ফি ও একাধিক আংশিক পেমেন্ট লগ',
       'বকেয়া ফি তালিকা ও দ্রুত Paid মার্ক করা',
@@ -80,7 +80,7 @@ export const PLAN_CARDS: CardSpec[] = [
       'বাংলা ও ইংরেজি দুই ভাষায় ব্যবহার',
     ],
     featuresEn: [
-      'Add up to 100 active students',
+      'Add up to 250 active students',
       'Unlimited batches & subjects',
       'Monthly fee & multi-partial payment log',
       'Due tracker with quick Mark as Paid',

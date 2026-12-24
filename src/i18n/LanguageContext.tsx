@@ -285,7 +285,7 @@ const DICT = {
   upgradeNow: { bn: 'প্ল্যান নিন', en: 'Subscribe' },
   choosePlan: { bn: 'সাবস্ক্রিপশন প্ল্যান নির্বাচন করুন', en: 'Choose a Subscription Plan' },
   planMonthly: { bn: 'মাসিক প্ল্যান', en: 'Monthly Plan' },
-  planQuarterly: { bn: '৩ মাসের প্ল্যান', en: '3-Month Plan' },
+  planQuarterly: { bn: '৬ মাসের প্ল্যান', en: '6-Month Plan' },
   planYearly: { bn: 'বার্ষিক প্ল্যান', en: 'Yearly Plan' },
   daysAccess: { bn: 'দিনের পূর্ণ অ্যাক্সেস', en: 'days full access' },
   bestValue: { bn: 'জনপ্রিয়', en: 'Popular' },

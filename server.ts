@@ -38,8 +38,8 @@ type PayMethod = 'bKash' | 'Nagad' | 'Bank' | 'Card';
 type CoachingPayMethod = 'Cash' | 'bKash' | 'Nagad' | 'Bank';
 
 const PLAN_CONFIG: Record<PlanId, { days: number; amount: number; currency: string; maxStudents: number | null }> = {
-  starter: { days: 30, amount: 100, currency: 'BDT', maxStudents: 50 },
-  popular: { days: 90, amount: 300, currency: 'BDT', maxStudents: 100 },
+  starter: { days: 30, amount: 99, currency: 'BDT', maxStudents: 100 },
+  popular: { days: 180, amount: 299, currency: 'BDT', maxStudents: 250 },
   unlimited: { days: 365, amount: 699, currency: 'BDT', maxStudents: null },
 };
 

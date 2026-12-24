@@ -27,8 +27,8 @@ const DEFAULT_CONFIG: AuthConfig = {
   googleClientId: null,
   trialDays: TRIAL_DAYS,
   plans: {
-    starter: { days: 30, amount: 100, currency: 'BDT', maxStudents: 50 },
-    popular: { days: 90, amount: 300, currency: 'BDT', maxStudents: 100 },
+    starter: { days: 30, amount: 99, currency: 'BDT', maxStudents: 100 },
+    popular: { days: 180, amount: 299, currency: 'BDT', maxStudents: 250 },
     unlimited: { days: 365, amount: 699, currency: 'BDT', maxStudents: null },
   },
 };
