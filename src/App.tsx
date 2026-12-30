@@ -34,6 +34,7 @@ import { CoachingProvider } from './store/CoachingContext';
 import { SmsProvider, useSms } from './store/SmsContext';
 import type { PlanId } from './types/auth';
 import type { NavSection } from './types/sms';
+import { isInstalledApp } from './utils/isAppShell';
 import { canAccessNav, defaultNavForRole } from './utils/permissions';
 
 function AppContent({
@@ -51,18 +52,15 @@ function AppContent({
   const [section, setSection] = useState<NavSection>(() =>
     subscription?.isLocked ? 'coaching-subscription' : defaultNavForRole(currentUser.role)
   );
-  const [showLockModal, setShowLockModal] = useState(false);
-  const prevLockedRef = React.useRef(isLocked);
+  const [showLockModal, setShowLockModal] = useState(() => Boolean(subscription?.isLocked));
 
   useEffect(() => {
     if (isLocked) {
       setSection('coaching-subscription');
-      if (!prevLockedRef.current) {
-        // Subscription/trial timer just hit 0 while using the app
-        setShowLockModal(true);
-      }
+      setShowLockModal(true);
+    } else {
+      setShowLockModal(false);
     }
-    prevLockedRef.current = isLocked;
   }, [isLocked]);
 
   useEffect(() => {
@@ -176,8 +174,8 @@ function AppContent({
             <div className="p-6 space-y-5">
               <p className="text-sm text-[#141233] leading-relaxed">
                 {lang === 'bn'
-                  ? 'আপনার সাবস্ক্রিপশন শেষ হয়েছে, আপনাকে সাবস্ক্রিপশন নিতে হবে। সাবস্ক্রিপশন না নেওয়া পর্যন্ত কোনো ফিচার কাজ করবে না।'
-                  : 'Your subscription has ended. You need to subscribe to continue. No features will work until you activate a subscription plan.'}
+                  ? 'আপনার সাবস্ক্রিপশন শেষ হয়েছে। দয়া করে সাবস্ক্রিপশন রিনিউ করুন—রিনিউ না করা পর্যন্ত সব ফিচার লক থাকবে।'
+                  : 'Your subscription has ended. Please renew your subscription—all features remain locked until you renew.'}
               </p>
               <button
                 type="button"
@@ -187,7 +185,7 @@ function AppContent({
                 }}
                 className="w-full py-3 rounded-xl bg-[#F25C05] hover:bg-[#D94E00] text-sm font-bold text-white transition-colors cursor-pointer"
               >
-                {lang === 'bn' ? 'সাবস্ক্রিপশন নিন' : 'Subscribe Now'}
+                {lang === 'bn' ? 'সাবস্ক্রিপশন রিনিউ করুন' : 'Renew Subscription'}
               </button>
             </div>
           </div>
@@ -199,7 +197,8 @@ function AppContent({
 
 function AuthGate() {
   const { ready, user, subscription, showPricingGate, dismissPricingGate } = useAuth();
-  const [authView, setAuthView] = useState<'landing' | 'auth'>('landing');
+  const inApp = React.useMemo(() => isInstalledApp(), []);
+  const [authView, setAuthView] = useState<'landing' | 'auth'>(() => (inApp ? 'auth' : 'landing'));
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [pendingPlan, setPendingPlan] = useState<PlanId | null>(null);
   const wasLoggedInRef = React.useRef(false);
@@ -210,9 +209,9 @@ function AuthGate() {
     } else if (wasLoggedInRef.current) {
       wasLoggedInRef.current = false;
       setPendingPlan(null);
-      setAuthView('landing');
+      setAuthView(inApp ? 'auth' : 'landing');
     }
-  }, [user]);
+  }, [user, inApp]);
 
   if (!ready) {
     return (
@@ -222,14 +221,16 @@ function AuthGate() {
     );
   }
 
+  // Inside APK / EXE / installed PWA -> skip Homepage and go straight to Login / Sign Up.
+  // On regular website -> show Homepage (LandingPage) first.
   if (!user) {
-    if (authView === 'auth') {
+    if (inApp || authView === 'auth') {
       return (
         <AuthScreen
           key={`${authMode}-${pendingPlan || 'none'}`}
           initialMode={authMode}
           selectedPlan={pendingPlan}
-          onBackHome={() => setAuthView('landing')}
+          onBackHome={inApp ? undefined : () => setAuthView('landing')}
         />
       );
     }
@@ -254,8 +255,9 @@ function AuthGate() {
     );
   }
 
-  // If the user clicked a specific pricing plan on the landing page before logging in (and isn't expired)
-  if (!subscription?.isLocked && (pendingPlan || showPricingGate)) {
+  // After login/signup: if user does NOT have an active paid subscription (and isn't expired-locked),
+  // take them straight to the Subscription page. Active paid subscribers skip directly to Dashboard.
+  if (!subscription?.isLocked && !subscription?.isSubscribed && (pendingPlan || showPricingGate)) {
     return (
       <SubscriptionView
         onboarding={true}

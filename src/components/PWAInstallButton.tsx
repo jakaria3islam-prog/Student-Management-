@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { useLanguage } from '../i18n/LanguageContext';
+import { isInstalledApp } from '../utils/isAppShell';
 
 interface PWAInstallButtonProps {
   variant?: 'dark' | 'light';
@@ -12,7 +13,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'l
   const { lang } = useLanguage();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) {
+  if (isInstalled || isInstalledApp()) {
     return null;
   }
 

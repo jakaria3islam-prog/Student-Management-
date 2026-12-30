@@ -133,6 +133,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
   const [showPricingGate, setShowPricingGate] = useState(false);
   const [serverBanner, setServerBanner] = useState<string | null>(null);
+  const lastAuthUidRef = React.useRef<string | null>(null);
 
   const dismissPricingGate = useCallback(() => {
     setShowPricingGate(false);
@@ -202,7 +203,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const syncProfileFromServer = useCallback(
-    async (fbUser: FirebaseUser) => {
+    async (fbUser: FirebaseUser): Promise<SubscriptionState | null> => {
       try {
         const idToken = await fbUser.getIdToken();
         const res = await fetch('/api/me', {
@@ -221,17 +222,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               ? 'Supabase ডেটাবেস এখনো কনফিগার করা হয়নি। Settings → Secrets-এ SUPABASE_URL ও SUPABASE_SECRET_KEY যোগ করুন।'
               : 'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in Settings → Secrets.'
           );
-          setUser({
-            id: fbUser.uid,
-            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
-            email: fbUser.email || '',
-            avatar: fbUser.photoURL || undefined,
-            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
-              ? 'google'
-              : 'email',
-            createdAt: new Date().toISOString(),
-          });
-          setSubscription({
+          const fallbackSub: SubscriptionState = {
             status: 'trial',
             isLocked: false,
             isSubscribed: false,
@@ -243,8 +234,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             maxStudents: TRIAL_MAX_STUDENTS,
             daysRemaining: TRIAL_DAYS,
             payments: [],
+          };
+          setUser({
+            id: fbUser.uid,
+            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
+            email: fbUser.email || '',
+            avatar: fbUser.photoURL || undefined,
+            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
+              ? 'google'
+              : 'email',
+            createdAt: new Date().toISOString(),
           });
-          return;
+          setSubscription(fallbackSub);
+          return fallbackSub;
         }
         if (!res.ok || !data.user || !data.subscription) {
           setServerBanner(
@@ -253,17 +255,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 ? 'Supabase ডেটাবেস থেকে তথ্য লোড করা যায়নি। supabase/schema.sql চালানো হয়েছে কিনা যাচাই করুন।'
                 : 'Could not load profile from Supabase. Make sure supabase/schema.sql has been executed.')
           );
-          setUser({
-            id: fbUser.uid,
-            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
-            email: fbUser.email || '',
-            avatar: fbUser.photoURL || undefined,
-            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
-              ? 'google'
-              : 'email',
-            createdAt: new Date().toISOString(),
-          });
-          setSubscription({
+          const fallbackSub: SubscriptionState = {
             status: 'trial',
             isLocked: false,
             isSubscribed: false,
@@ -275,27 +267,71 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             maxStudents: TRIAL_MAX_STUDENTS,
             daysRemaining: TRIAL_DAYS,
             payments: [],
+          };
+          setUser({
+            id: fbUser.uid,
+            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
+            email: fbUser.email || '',
+            avatar: fbUser.photoURL || undefined,
+            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
+              ? 'google'
+              : 'email',
+            createdAt: new Date().toISOString(),
           });
-          return;
+          setSubscription(fallbackSub);
+          return fallbackSub;
         }
         setSupabaseReady(true);
         setServerBanner(null);
         setUser(data.user);
         setSubscription(data.subscription);
+        return data.subscription;
       } catch {
         setServerBanner(
           lang === 'bn'
             ? 'সার্ভারের সাথে সংযোগ করা যায়নি।'
             : 'Could not connect to the backend server.'
         );
+        return null;
       }
     },
     [lang]
   );
 
+  const applyPostAuthGate = useCallback((uid: string, sub: SubscriptionState | null, forceShow: boolean) => {
+    if (!sub || sub.isSubscribed || sub.isLocked) {
+      setShowPricingGate(false);
+      return;
+    }
+    if (forceShow) {
+      try {
+        sessionStorage.removeItem(`wk_pricing_seen_${uid}`);
+      } catch {
+        // ignore storage restrictions
+      }
+      setShowPricingGate(true);
+      return;
+    }
+    let alreadySeen = false;
+    try {
+      alreadySeen = sessionStorage.getItem(`wk_pricing_seen_${uid}`) === '1';
+    } catch {
+      alreadySeen = false;
+    }
+    setShowPricingGate(!alreadySeen);
+  }, []);
+
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
+        if (lastAuthUidRef.current) {
+          try {
+            sessionStorage.removeItem(`wk_pricing_seen_${lastAuthUidRef.current}`);
+          } catch {
+            // ignore
+          }
+        }
+        lastAuthUidRef.current = null;
         setUser(null);
         setSubscription(null);
         setShowPricingGate(false);
@@ -303,12 +339,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setReady(true);
         return;
       }
-      await syncProfileFromServer(fbUser);
-      setShowPricingGate(false);
+      const isNewSessionUser = lastAuthUidRef.current !== fbUser.uid;
+      lastAuthUidRef.current = fbUser.uid;
+      const sub = await syncProfileFromServer(fbUser);
+      if (isNewSessionUser) {
+        applyPostAuthGate(fbUser.uid, sub, false);
+      }
       setReady(true);
     });
     return unsubscribe;
-  }, [syncProfileFromServer]);
+  }, [syncProfileFromServer, applyPostAuthGate]);
 
   // Real-time expiry lock: flips isLocked immediately when 15-day trial or subscription hits 0
   useEffect(() => {
@@ -354,8 +394,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (name.trim()) {
         await updateProfile(cred.user, { displayName: name.trim().slice(0, 80) });
       }
-      setShowPricingGate(false);
-      await syncProfileFromServer(cred.user);
+      const sub = await syncProfileFromServer(cred.user);
+      applyPostAuthGate(cred.user.uid, sub, true);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err, lang) };
@@ -365,8 +405,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithEmail: AuthContextValue['loginWithEmail'] = async (email, password) => {
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      setShowPricingGate(false);
-      await syncProfileFromServer(cred.user);
+      const sub = await syncProfileFromServer(cred.user);
+      applyPostAuthGate(cred.user.uid, sub, true);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err, lang) };
@@ -376,8 +416,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithGoogle: AuthContextValue['loginWithGoogle'] = async () => {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      setShowPricingGate(false);
-      await syncProfileFromServer(cred.user);
+      const sub = await syncProfileFromServer(cred.user);
+      applyPostAuthGate(cred.user.uid, sub, true);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err, lang) };
