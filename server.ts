@@ -1849,8 +1849,28 @@ async function startServer() {
 
   if (!IS_PROD) {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8 still injects hmrPort = 24678 into /@vite/client in middlewareMode even when hmr/ws are false.
+    // Stub only the HMR WebSocket transport in dev so preview environments without WS forwarding stay error-free.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) {
+          next();
+          return;
+        }
+        const patched = result.code
+          .replace(/await wsTransport\.connect\(handlers\);/g, 'return;')
+          .replace(/await wsTransport\.disconnect\(\);/g, 'return;')
+          .replace(/wsTransport\.send\(data\);/g, 'return;');
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(patched);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {
