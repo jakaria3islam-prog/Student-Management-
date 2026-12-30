@@ -21,6 +21,7 @@ import { useCoaching } from '../store/CoachingContext';
 import { useSms } from '../store/SmsContext';
 import type { NavSection } from '../types/sms';
 import { canAccessNav } from '../utils/permissions';
+import { PWAInstallButton } from './PWAInstallButton';
 import { Avatar } from './ui/Primitives';
 
 interface NavItem {
@@ -269,6 +270,7 @@ export function AppShell({
                 </button>
               )
             )}
+            <PWAInstallButton variant="light" />
             <span className="hidden xl:inline text-xs text-[#5B5F7A] whitespace-nowrap">
               {settings.centerName}
             </span>

@@ -27,6 +27,7 @@ import { SettingsView } from './components/SettingsView';
 import { StudentsView } from './components/StudentsView';
 import { TeachersView } from './components/TeachersView';
 import { LanguageProvider, useLanguage } from './i18n/LanguageContext';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { ToastContainer } from './components/ui/Primitives';
 import { AuthProvider, useAuth } from './store/AuthContext';
 import { CoachingProvider } from './store/CoachingContext';
@@ -281,6 +282,7 @@ export default function App() {
     <LanguageProvider>
       <AuthProvider>
         <AuthGate />
+        <OfflineIndicator />
       </AuthProvider>
     </LanguageProvider>
   );

@@ -13,6 +13,7 @@ import { useLanguage } from '../i18n/LanguageContext';
 import { useAuth } from '../store/AuthContext';
 import type { PlanId } from '../types/auth';
 import { PLAN_CARDS } from './auth/planCards';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface LandingPageProps {
   onStartTrial: () => void;
@@ -118,6 +119,8 @@ export function LandingPage({ onStartTrial, onLoginClick, onSelectPlan }: Landin
                 EN
               </button>
             </div>
+
+            <PWAInstallButton variant="dark" />
 
             <button
               type="button"
