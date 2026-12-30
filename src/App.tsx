@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { SubscriptionView } from './components/auth/SubscriptionView';
+import { VerifyEmailScreen } from './components/auth/VerifyEmailScreen';
 import { LandingPage } from './components/LandingPage';
 import { CoachingBatchesView } from './components/coaching/CoachingBatchesView';
 import { CoachingFinanceView } from './components/coaching/CoachingFinanceView';
@@ -50,9 +51,12 @@ function AppContent({
   const isLocked = Boolean(subscription?.isLocked);
 
   const [section, setSection] = useState<NavSection>(() =>
-    subscription?.isLocked ? 'coaching-subscription' : defaultNavForRole(currentUser.role)
+    !subscription?.isSubscribed || subscription?.isLocked
+      ? 'coaching-subscription'
+      : defaultNavForRole(currentUser.role)
   );
   const [showLockModal, setShowLockModal] = useState(() => Boolean(subscription?.isLocked));
+  const routedSubForRef = React.useRef<boolean>(false);
 
   useEffect(() => {
     if (isLocked) {
@@ -62,6 +66,17 @@ function AppContent({
       setShowLockModal(false);
     }
   }, [isLocked]);
+
+  // On initial login/entry: if user has no active paid subscription (free trial or pending plan),
+  // land them straight on the Dashboard's Subscription section across website, APK, and EXE.
+  useEffect(() => {
+    if (routedSubForRef.current) return;
+    if (!subscription) return;
+    routedSubForRef.current = true;
+    if (!subscription.isSubscribed || initialPlan) {
+      setSection('coaching-subscription');
+    }
+  }, [subscription, initialPlan]);
 
   useEffect(() => {
     if (isLocked) return;
@@ -107,7 +122,13 @@ function AppContent({
       case 'coaching-finance':
         return <CoachingFinanceView />;
       case 'coaching-subscription':
-        return <SubscriptionView />;
+        return (
+          <SubscriptionView
+            standalone={false}
+            initialPlan={initialPlan}
+            onContinue={() => onClearPlan?.()}
+          />
+        );
       case 'coaching-reports':
         return <CoachingReportsView />;
       case 'coaching-settings':
@@ -196,7 +217,7 @@ function AppContent({
 }
 
 function AuthGate() {
-  const { ready, user, subscription, showPricingGate, dismissPricingGate } = useAuth();
+  const { ready, user, needsEmailVerification } = useAuth();
   const inApp = React.useMemo(() => isInstalledApp(), []);
   const [authView, setAuthView] = useState<'landing' | 'auth'>(() => (inApp ? 'auth' : 'landing'));
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
@@ -219,6 +240,11 @@ function AuthGate() {
         <div className="h-8 w-8 rounded-full border-2 border-white/20 border-t-[#F25C05] animate-spin" />
       </div>
     );
+  }
+
+  // Block unverified email/password accounts until the user clicks the verification link in their inbox
+  if (needsEmailVerification) {
+    return <VerifyEmailScreen />;
   }
 
   // Inside APK / EXE / installed PWA -> skip Homepage and go straight to Login / Sign Up.
@@ -255,25 +281,14 @@ function AuthGate() {
     );
   }
 
-  // After login/signup: if user does NOT have an active paid subscription (and isn't expired-locked),
-  // take them straight to the Subscription page. Active paid subscribers skip directly to Dashboard.
-  if (!subscription?.isLocked && !subscription?.isSubscribed && (pendingPlan || showPricingGate)) {
-    return (
-      <SubscriptionView
-        onboarding={true}
-        initialPlan={pendingPlan}
-        onContinue={() => {
-          setPendingPlan(null);
-          dismissPricingGate();
-        }}
-      />
-    );
-  }
-
   return (
     <SmsProvider>
       <CoachingProvider>
-        <AppContent initialPlan={pendingPlan} onClearPlan={() => setPendingPlan(null)} />
+        <AppContent
+          key={user.id}
+          initialPlan={pendingPlan}
+          onClearPlan={() => setPendingPlan(null)}
+        />
       </CoachingProvider>
     </SmsProvider>
   );

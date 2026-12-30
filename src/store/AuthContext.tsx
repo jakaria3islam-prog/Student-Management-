@@ -2,6 +2,8 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  reload,
+  sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -44,6 +46,8 @@ interface AuthContextValue {
   config: AuthConfig;
   supabaseReady: boolean;
   user: AuthUser | null;
+  needsEmailVerification: boolean;
+  unverifiedEmail: string | null;
   subscription: SubscriptionState | null;
   showPricingGate: boolean;
   dismissPricingGate: () => void;
@@ -51,6 +55,8 @@ interface AuthContextValue {
   signupWithEmail: (name: string, email: string, password: string) => Promise<AuthActionResult>;
   loginWithEmail: (email: string, password: string) => Promise<AuthActionResult>;
   loginWithGoogle: () => Promise<AuthActionResult>;
+  resendVerificationEmail: () => Promise<AuthActionResult>;
+  checkEmailVerified: () => Promise<AuthActionResult>;
   activateSubscription: (payload: {
     plan: PlanId;
     method: SubscriptionPayMethod;
@@ -130,10 +136,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [config, setConfig] = useState<AuthConfig>(DEFAULT_CONFIG);
   const [supabaseReady, setSupabaseReady] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
   const [showPricingGate, setShowPricingGate] = useState(false);
   const [serverBanner, setServerBanner] = useState<string | null>(null);
   const lastAuthUidRef = React.useRef<string | null>(null);
+
+  const requiresEmailVerification = (fbUser: FirebaseUser): boolean => {
+    const isGoogle = fbUser.providerData.some((p) => p.providerId === 'google.com');
+    const isPassword = fbUser.providerData.some((p) => p.providerId === 'password');
+    return isPassword && !isGoogle && !fbUser.emailVerified;
+  };
 
   const dismissPricingGate = useCallback(() => {
     setShowPricingGate(false);
@@ -333,12 +347,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         lastAuthUidRef.current = null;
         setUser(null);
+        setNeedsEmailVerification(false);
+        setUnverifiedEmail(null);
         setSubscription(null);
         setShowPricingGate(false);
         setServerBanner(null);
         setReady(true);
         return;
       }
+      if (requiresEmailVerification(fbUser)) {
+        setNeedsEmailVerification(true);
+        setUnverifiedEmail(fbUser.email || null);
+        setUser(null);
+        setSubscription(null);
+        setShowPricingGate(false);
+        setReady(true);
+        return;
+      }
+      setNeedsEmailVerification(false);
+      setUnverifiedEmail(null);
       const isNewSessionUser = lastAuthUidRef.current !== fbUser.uid;
       lastAuthUidRef.current = fbUser.uid;
       const sub = await syncProfileFromServer(fbUser);
@@ -394,8 +421,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (name.trim()) {
         await updateProfile(cred.user, { displayName: name.trim().slice(0, 80) });
       }
-      const sub = await syncProfileFromServer(cred.user);
-      applyPostAuthGate(cred.user.uid, sub, true);
+      await sendEmailVerification(cred.user);
+      setNeedsEmailVerification(true);
+      setUnverifiedEmail(cred.user.email || email.trim());
+      setUser(null);
+      setSubscription(null);
+      setShowPricingGate(false);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err, lang) };
@@ -405,6 +436,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithEmail: AuthContextValue['loginWithEmail'] = async (email, password) => {
     try {
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+      if (requiresEmailVerification(cred.user)) {
+        setNeedsEmailVerification(true);
+        setUnverifiedEmail(cred.user.email || email.trim());
+        setUser(null);
+        setSubscription(null);
+        setShowPricingGate(false);
+        return { ok: true };
+      }
+      setNeedsEmailVerification(false);
+      setUnverifiedEmail(null);
       const sub = await syncProfileFromServer(cred.user);
       applyPostAuthGate(cred.user.uid, sub, true);
       return { ok: true };
@@ -416,8 +457,50 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginWithGoogle: AuthContextValue['loginWithGoogle'] = async () => {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
+      setNeedsEmailVerification(false);
+      setUnverifiedEmail(null);
       const sub = await syncProfileFromServer(cred.user);
       applyPostAuthGate(cred.user.uid, sub, true);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err, lang) };
+    }
+  };
+
+  const resendVerificationEmail: AuthContextValue['resendVerificationEmail'] = async () => {
+    try {
+      if (!auth.currentUser) {
+        return { ok: false, error: lang === 'bn' ? 'আবার লগইন করুন।' : 'Please sign in again.' };
+      }
+      await sendEmailVerification(auth.currentUser);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: mapFirebaseAuthError(err, lang) };
+    }
+  };
+
+  const checkEmailVerified: AuthContextValue['checkEmailVerified'] = async () => {
+    try {
+      const current = auth.currentUser;
+      if (!current) {
+        return { ok: false, error: lang === 'bn' ? 'আবার লগইন করুন।' : 'Please sign in again.' };
+      }
+      await reload(current);
+      if (!current.emailVerified) {
+        return {
+          ok: false,
+          error:
+            lang === 'bn'
+              ? 'এখনো ইমেইল ভেরিফাই করা হয়নি। Inbox বা Spam ফোল্ডারের লিংকে ক্লিক করে আবার চেষ্টা করুন।'
+              : 'Email is not verified yet. Click the link in your Inbox or Spam folder and try again.',
+        };
+      }
+      await current.getIdToken(true);
+      setNeedsEmailVerification(false);
+      setUnverifiedEmail(null);
+      lastAuthUidRef.current = current.uid;
+      const sub = await syncProfileFromServer(current);
+      applyPostAuthGate(current.uid, sub, true);
       return { ok: true };
     } catch (err) {
       return { ok: false, error: mapFirebaseAuthError(err, lang) };
@@ -470,6 +553,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
     setUser(null);
+    setNeedsEmailVerification(false);
+    setUnverifiedEmail(null);
     setSubscription(null);
     setShowPricingGate(false);
     setServerBanner(null);
@@ -482,6 +567,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         config,
         supabaseReady,
         user,
+        needsEmailVerification,
+        unverifiedEmail,
         subscription,
         showPricingGate,
         dismissPricingGate,
@@ -489,6 +576,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signupWithEmail,
         loginWithEmail,
         loginWithGoogle,
+        resendVerificationEmail,
+        checkEmailVerified,
         activateSubscription,
         checkOrderStatus,
         refreshSession,
