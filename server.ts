@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -667,6 +668,73 @@ async function startServer() {
       approvalRequired: Boolean(EXTERNAL_ADMIN_API_KEY || CALLBACK_SIGNING_SECRET),
       plans: PLAN_CONFIG,
     });
+  });
+
+  // Public direct APK download proxy (hardcoded Google Drive ID allowlist — never redirects user off-site)
+  app.get('/api/download/android-apk', async (_req, res) => {
+    const rawId = (process.env.ANDROID_APK_DRIVE_ID || '1QiQkvuJyxeWVOoqyNUIK-_Ydf3ow5mR7').trim();
+    if (!/^[a-zA-Z0-9_-]{10,80}$/.test(rawId)) {
+      res.status(400).json({ error: 'Invalid APK file configuration.' });
+      return;
+    }
+
+    const buildDriveUrl = (confirmUuid?: string) => {
+      const u = new URL('https://drive.usercontent.google.com/download');
+      u.searchParams.set('id', rawId);
+      u.searchParams.set('export', 'download');
+      u.searchParams.set('confirm', 't');
+      if (confirmUuid) u.searchParams.set('uuid', confirmUuid);
+      return u.toString();
+    };
+
+    try {
+      let upstream = await fetch(buildDriveUrl(), {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(30_000),
+      });
+
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (upstream.ok && ct.includes('text/html')) {
+        const html = await upstream.text();
+        const uuidMatch = html.match(/name="uuid"\s+value="([a-zA-Z0-9_-]+)"/);
+        if (uuidMatch) {
+          upstream = await fetch(buildDriveUrl(uuidMatch[1]), {
+            redirect: 'follow',
+            signal: AbortSignal.timeout(30_000),
+          });
+        } else {
+          res.status(502).json({ error: 'APK download is temporarily unavailable.' });
+          return;
+        }
+      }
+
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.status || 502).json({ error: 'Failed to fetch APK file.' });
+        return;
+      }
+
+      const contentLength = upstream.headers.get('content-length');
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="StudentMS.apk"');
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      if (contentLength) {
+        res.setHeader('Content-Length', contentLength);
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.end();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Failed to download APK file.' });
+      }
+    }
   });
 
   app.get('/api/me', requireSupabase, requireFirebaseAuth, async (req: AuthedRequest, res) => {

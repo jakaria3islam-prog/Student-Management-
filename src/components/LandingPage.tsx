@@ -12,6 +12,7 @@ import {
 import { useLanguage } from '../i18n/LanguageContext';
 import { useAuth } from '../store/AuthContext';
 import type { PlanId } from '../types/auth';
+import { AppDownloadSection } from './AppDownloadSection';
 import { PLAN_CARDS } from './auth/planCards';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -90,6 +91,9 @@ export function LandingPage({ onStartTrial, onLoginClick, onSelectPlan }: Landin
           </div>
 
           <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-white/75">
+            <a href="#download" className="hover:text-white transition-colors">
+              {lang === 'bn' ? 'ডাউনলোড' : 'Download'}
+            </a>
             <a href="#pricing" className="hover:text-white transition-colors">
               {lang === 'bn' ? 'প্রাইসিং' : 'Pricing'}
             </a>
@@ -202,7 +206,10 @@ export function LandingPage({ onStartTrial, onLoginClick, onSelectPlan }: Landin
         </div>
       </section>
 
-      {/* Pricing Section directly below Hero */}
+      {/* Download Section directly below Hero */}
+      <AppDownloadSection />
+
+      {/* Pricing Section */}
       <section id="pricing" className="px-4 sm:px-8 py-12 sm:py-16 border-t border-white/10">
         <div className="max-w-6xl mx-auto">
           <div className="text-center max-w-2xl mx-auto mb-12">
