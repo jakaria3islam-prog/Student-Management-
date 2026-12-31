@@ -670,27 +670,45 @@ async function startServer() {
     });
   });
 
-  // Public direct APK download proxy (hardcoded Google Drive ID allowlist — never redirects user off-site)
-  app.get('/api/download/android-apk', async (_req, res) => {
-    const rawId = (process.env.ANDROID_APK_DRIVE_ID || '1QiQkvuJyxeWVOoqyNUIK-_Ydf3ow5mR7').trim();
-    if (!/^[a-zA-Z0-9_-]{10,80}$/.test(rawId)) {
-      res.status(400).json({ error: 'Invalid APK file configuration.' });
+  // Shared server-side Google Drive download proxy (hardcoded allowlisted IDs — downloads stay on-site)
+  async function streamDriveAsset(
+    req: Request,
+    res: Response,
+    options: {
+      driveId: string;
+      filename: string;
+      contentType: string;
+    }
+  ) {
+    if (!/^[a-zA-Z0-9_-]{10,80}$/.test(options.driveId)) {
+      res.status(400).json({ error: 'Invalid file configuration.' });
       return;
     }
 
     const buildDriveUrl = (confirmUuid?: string) => {
       const u = new URL('https://drive.usercontent.google.com/download');
-      u.searchParams.set('id', rawId);
+      u.searchParams.set('id', options.driveId);
       u.searchParams.set('export', 'download');
       u.searchParams.set('confirm', 't');
       if (confirmUuid) u.searchParams.set('uuid', confirmUuid);
       return u.toString();
     };
 
+    const controller = new AbortController();
+    const headerTimeout = setTimeout(() => controller.abort(), 30_000);
+    let handedOffRedirect = false;
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    };
+    req.on('close', onClientClose);
+
     try {
-      let upstream = await fetch(buildDriveUrl(), {
+      let targetUrl = buildDriveUrl();
+      let upstream = await fetch(targetUrl, {
         redirect: 'follow',
-        signal: AbortSignal.timeout(30_000),
+        signal: controller.signal,
       });
 
       const ct = (upstream.headers.get('content-type') || '').toLowerCase();
@@ -698,27 +716,42 @@ async function startServer() {
         const html = await upstream.text();
         const uuidMatch = html.match(/name="uuid"\s+value="([a-zA-Z0-9_-]+)"/);
         if (uuidMatch) {
-          upstream = await fetch(buildDriveUrl(uuidMatch[1]), {
+          targetUrl = buildDriveUrl(uuidMatch[1]);
+          upstream = await fetch(targetUrl, {
             redirect: 'follow',
-            signal: AbortSignal.timeout(30_000),
+            signal: controller.signal,
           });
         } else {
-          res.status(502).json({ error: 'APK download is temporarily unavailable.' });
+          clearTimeout(headerTimeout);
+          res.status(502).json({ error: 'File download is temporarily unavailable.' });
           return;
         }
       }
 
+      clearTimeout(headerTimeout);
+
       if (!upstream.ok || !upstream.body) {
-        res.status(upstream.status || 502).json({ error: 'Failed to fetch APK file.' });
+        res.status(upstream.status || 502).json({ error: 'Failed to fetch file.' });
         return;
       }
 
-      const contentLength = upstream.headers.get('content-length');
-      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-      res.setHeader('Content-Disposition', 'attachment; filename="StudentMS.apk"');
+      const contentLengthHeader = upstream.headers.get('content-length');
+      const contentLengthNum = contentLengthHeader ? Number(contentLengthHeader) : 0;
+
+      // Cloud Run / proxy layers cap HTTP/1.1 streamed responses at 32 MiB; redirect large binaries directly to Google's attachment CDN.
+      if (contentLengthNum > 20 * 1024 * 1024) {
+        handedOffRedirect = true;
+        controller.abort();
+        res.setHeader('Cache-Control', 'no-store');
+        res.redirect(302, upstream.url || targetUrl);
+        return;
+      }
+
+      res.setHeader('Content-Type', options.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${options.filename}"`);
       res.setHeader('Cache-Control', 'public, max-age=300');
-      if (contentLength) {
-        res.setHeader('Content-Length', contentLength);
+      if (contentLengthHeader) {
+        res.setHeader('Content-Length', contentLengthHeader);
       }
 
       const nodeStream = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream);
@@ -731,10 +764,31 @@ async function startServer() {
       });
       nodeStream.pipe(res);
     } catch {
-      if (!res.headersSent) {
-        res.status(502).json({ error: 'Failed to download APK file.' });
+      clearTimeout(headerTimeout);
+      if (!handedOffRedirect && !res.headersSent) {
+        res.status(502).json({ error: 'Failed to download file.' });
       }
+    } finally {
+      req.off('close', onClientClose);
     }
+  }
+
+  app.get('/api/download/android-apk', (req, res) => {
+    const driveId = (process.env.ANDROID_APK_DRIVE_ID || '1QiQkvuJyxeWVOoqyNUIK-_Ydf3ow5mR7').trim();
+    void streamDriveAsset(req, res, {
+      driveId,
+      filename: 'StudentMS.apk',
+      contentType: 'application/vnd.android.package-archive',
+    });
+  });
+
+  app.get('/api/download/windows-exe', (req, res) => {
+    const driveId = (process.env.WINDOWS_EXE_DRIVE_ID || '1gH12NNV_ySRxshLBwmA4IjhBjjNKlphm').trim();
+    void streamDriveAsset(req, res, {
+      driveId,
+      filename: 'StudentMS-Setup.exe',
+      contentType: 'application/vnd.microsoft.portable-executable',
+    });
   });
 
   app.get('/api/me', requireSupabase, requireFirebaseAuth, async (req: AuthedRequest, res) => {

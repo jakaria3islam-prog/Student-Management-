@@ -1,5 +1,4 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { createInitialSeed } from '../data/seed';
 import type {
   AcademicSession,
   AppUser,
@@ -161,19 +160,75 @@ function recomputeInvoice(inv: Invoice, allPayments: Payment[]): Invoice {
   return { ...inv, paidAmount: verifiedTotal, status };
 }
 
+function createEmptySmsDatabase(): SmsDatabase {
+  return {
+    users: [
+      {
+        id: 'usr-super',
+        name: 'Administrator',
+        email: 'admin@studentms.local',
+        role: 'super_admin',
+      },
+    ],
+    sessions: [],
+    departments: [],
+    classes: [],
+    sections: [],
+    subjects: [],
+    rooms: [],
+    guardians: [],
+    students: [],
+    teachers: [],
+    attendance: [],
+    teacherAttendance: [],
+    feeStructures: [],
+    invoices: [],
+    payments: [],
+    gradingRules: [],
+    exams: [],
+    marks: [],
+    timetables: [],
+    notices: [],
+    activityLogs: [],
+    settings: {
+      name: 'Coaching Center',
+      tagline: 'Student Management System',
+      address: '',
+      phone: '',
+      email: '',
+      website: '',
+      principalName: '',
+      currencySymbol: '৳',
+      currencyCode: 'BDT',
+      emailNotificationsEnabled: false,
+      smsNotificationsEnabled: false,
+      smsGatewaySenderId: '',
+    },
+    storeProducts: [],
+    storeOrders: [],
+    counters: {
+      student: 1,
+      admission: 1,
+      invoice: 1,
+      receipt: 1,
+      teacher: 1,
+    },
+  };
+}
+
 function loadDatabase(): SmsDatabase {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as SmsDatabase;
-      if (parsed && Array.isArray(parsed.students) && Array.isArray(parsed.users)) {
+      if (parsed && Array.isArray(parsed.students) && Array.isArray(parsed.users) && parsed.users.length > 0) {
         return parsed;
       }
     }
   } catch {
-    // Fallback to initial seed
+    // Fallback to empty database
   }
-  return createInitialSeed();
+  return createEmptySmsDatabase();
 }
 
 function uid(prefix: string): string {
@@ -268,7 +323,7 @@ export function SmsProvider({ children }: { children: React.ReactNode }) {
       deny('Only Super Admin can reset system records.');
       return;
     }
-    const fresh = createInitialSeed();
+    const fresh = createEmptySmsDatabase();
     setDb(fresh);
     toast('All local records cleared.', 'info');
   }, [currentUser.role, deny, toast]);

@@ -11,9 +11,8 @@ import {
   Smartphone,
   Users,
   Wallet,
-  X,
 } from 'lucide-react';
-import { usePWAInstall } from '../hooks/usePWAInstall';
+import { ANDROID_APK_DOWNLOAD_URL, WINDOWS_EXE_DOWNLOAD_URL } from '../constants/downloads';
 import { useLanguage } from '../i18n/LanguageContext';
 import { useAuth } from '../store/AuthContext';
 import type { PlanId } from '../types/auth';
@@ -29,16 +28,14 @@ interface LandingPageProps {
 export function LandingPage({ onStartTrial, onLoginClick, onSelectPlan }: LandingPageProps) {
   const { lang, setLang } = useLanguage();
   const { config } = useAuth();
-  const { isInstallable, isInstalled, install } = usePWAInstall();
-  const [showWindowsGuide, setShowWindowsGuide] = useState(false);
   const plans = config.plans;
+  const [downloading, setDownloading] = useState<'apk' | 'exe' | null>(null);
 
-  const handleWindowsClick = async () => {
-    if (isInstallable) {
-      await install();
-      return;
-    }
-    setShowWindowsGuide(true);
+  const handleDownloadClick = (type: 'apk' | 'exe') => {
+    setDownloading(type);
+    window.setTimeout(() => {
+      setDownloading((prev) => (prev === type ? null : prev));
+    }, 5000);
   };
 
   const features = [
@@ -218,31 +215,44 @@ export function LandingPage({ onStartTrial, onLoginClick, onSelectPlan }: Landin
           {/* Compact App Download Buttons inside Hero */}
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <a
-              href="/api/download/android-apk"
-              download="StudentMS.apk"
+              href={ANDROID_APK_DOWNLOAD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => handleDownloadClick('apk')}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#10B981]/15 hover:bg-[#10B981]/25 border border-[#34D399]/40 text-xs font-semibold text-[#A7F3D0] hover:text-white transition-colors"
             >
               <Smartphone className="h-3.5 w-3.5 shrink-0" />
-              <span>{lang === 'bn' ? 'Android APK ডাউনলোড' : 'Download APK'}</span>
+              <span>
+                {downloading === 'apk'
+                  ? lang === 'bn'
+                    ? 'APK ডাউনলোড শুরু হচ্ছে...'
+                    : 'Starting APK...'
+                  : lang === 'bn'
+                    ? 'Android APK ডাউনলোড'
+                    : 'Download APK'}
+              </span>
               <Download className="h-3.5 w-3.5 shrink-0 opacity-80" />
             </a>
 
-            {isInstalled ? (
-              <span className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-white/10 border border-white/20 text-xs font-semibold text-[#93C5FD]">
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                <span>{lang === 'bn' ? 'Windows অ্যাপ ইনস্টল আছে' : 'Windows App Installed'}</span>
+            <a
+              href={WINDOWS_EXE_DOWNLOAD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => handleDownloadClick('exe')}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6]/15 hover:bg-[#3B82F6]/25 border border-[#60A5FA]/40 text-xs font-semibold text-[#BFDBFE] hover:text-white transition-colors"
+            >
+              <Monitor className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {downloading === 'exe'
+                  ? lang === 'bn'
+                    ? 'EXE ডাউনলোড শুরু হচ্ছে...'
+                    : 'Starting EXE...'
+                  : lang === 'bn'
+                    ? 'Windows EXE ডাউনলোড'
+                    : 'Download Windows EXE'}
               </span>
-            ) : (
-              <button
-                type="button"
-                onClick={handleWindowsClick}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#3B82F6]/15 hover:bg-[#3B82F6]/25 border border-[#60A5FA]/40 text-xs font-semibold text-[#BFDBFE] hover:text-white transition-colors cursor-pointer"
-              >
-                <Monitor className="h-3.5 w-3.5 shrink-0" />
-                <span>{lang === 'bn' ? 'Windows অ্যাপ ইনস্টল' : 'Windows App'}</span>
-                <Download className="h-3.5 w-3.5 shrink-0 opacity-80" />
-              </button>
-            )}
+              <Download className="h-3.5 w-3.5 shrink-0 opacity-80" />
+            </a>
           </div>
         </div>
       </section>
@@ -394,73 +404,6 @@ export function LandingPage({ onStartTrial, onLoginClick, onSelectPlan }: Landin
           </button>
         </div>
       </footer>
-
-      {showWindowsGuide && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl border border-[#E5E7F0] text-[#141233]">
-            <div className="flex items-center justify-between gap-3 mb-4">
-              <div className="flex items-center gap-2.5">
-                <div className="h-9 w-9 rounded-lg bg-[#EFF6FF] text-[#2563EB] flex items-center justify-center shrink-0">
-                  <Monitor className="h-5 w-5" />
-                </div>
-                <h3 className="text-base font-bold">
-                  {lang === 'bn' ? 'Windows-এ ইনস্টল করার নিয়ম' : 'How to Install on Windows'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowWindowsGuide(false)}
-                className="p-1.5 rounded-lg text-[#5B5F7A] hover:bg-[#F8F8FC] cursor-pointer"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-3 text-sm text-[#3F435D] leading-relaxed">
-              {lang === 'bn' ? (
-                <>
-                  <p>
-                    <strong>১.</strong> Windows কম্পিউটারে <strong>Google Chrome</strong> অথবা{' '}
-                    <strong>Microsoft Edge</strong> দিয়ে এই ওয়েবসাইটটি ওপেন করুন।
-                  </p>
-                  <p>
-                    <strong>২.</strong> অ্যাড্রেস বারের ডান পাশে থাকা{' '}
-                    <strong>Install (কম্পিউটার আইকন)</strong> বাটনে ক্লিক করুন।
-                  </p>
-                  <p>
-                    <strong>৩.</strong> অথবা <strong>⋮ মেনু → Apps → Install Student Management System</strong> ক্লিক করুন।
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p>
-                    <strong>1.</strong> Open this website on your Windows PC using{' '}
-                    <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong>.
-                  </p>
-                  <p>
-                    <strong>2.</strong> Click the <strong>Install app</strong> icon on the right side
-                    of the address bar.
-                  </p>
-                  <p>
-                    <strong>3.</strong> Or open <strong>⋮ menu → Apps → Install Student Management System</strong>.
-                  </p>
-                </>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowWindowsGuide(false)}
-              className="mt-5 w-full rounded-xl bg-[#231F6B] hover:bg-[#1A1652] py-2.5 text-sm font-semibold text-white transition-colors cursor-pointer"
-            >
-              {lang === 'bn' ? 'বুঝেছি' : 'Got it'}
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
