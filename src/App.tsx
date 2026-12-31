@@ -14,7 +14,6 @@ import { CoachingStudentsView } from './components/coaching/CoachingStudentsView
 import { AcademicsView } from './components/AcademicsView';
 import { AdmissionsView } from './components/AdmissionsView';
 import { AttendanceView } from './components/AttendanceView';
-import { EcommerceView } from './components/EcommerceView';
 import { ExamsView } from './components/ExamsView';
 import { FeesView } from './components/FeesView';
 import { IdCardsView } from './components/IdCardsView';
@@ -29,14 +28,129 @@ import { StudentsView } from './components/StudentsView';
 import { TeachersView } from './components/TeachersView';
 import { LanguageProvider, useLanguage } from './i18n/LanguageContext';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { SupportChatView } from './components/SupportChatView';
 import { ToastContainer } from './components/ui/Primitives';
+import { auth } from './firebase';
 import { AuthProvider, useAuth } from './store/AuthContext';
 import { CoachingProvider } from './store/CoachingContext';
 import { SmsProvider, useSms } from './store/SmsContext';
-import type { PlanId } from './types/auth';
+import type { PlanId, SubscriptionState } from './types/auth';
 import type { NavSection } from './types/sms';
 import { isInstalledApp } from './utils/isAppShell';
 import { canAccessNav, defaultNavForRole } from './utils/permissions';
+
+function SubscriptionLiveSync() {
+  const { user, subscription, applySubscriptionUpdate } = useAuth();
+  const { toast } = useSms();
+  const { lang } = useLanguage();
+  const prevOrderStatusRef = React.useRef<Map<string, string>>(new Map());
+
+  React.useEffect(() => {
+    if (!user || !subscription) {
+      prevOrderStatusRef.current = new Map();
+      return;
+    }
+    const prev = prevOrderStatusRef.current;
+    const next = new Map<string, string>();
+    for (const p of subscription.payments || []) {
+      const st = p.status || 'approved';
+      next.set(p.id, st);
+      if (prev.get(p.id) === 'pending' && st === 'approved') {
+        toast(
+          lang === 'bn'
+            ? 'আপনার সাবস্ক্রিপশন অর্ডারটি অনুমোদিত হয়েছে এবং প্যাকেজ চালু হয়েছে!'
+            : 'Your subscription order has been approved and activated!',
+          'success'
+        );
+      } else if (prev.get(p.id) === 'pending' && st === 'rejected') {
+        toast(
+          lang === 'bn'
+            ? 'আপনার সাবস্ক্রিপশন অর্ডারটি বাতিল করা হয়েছে।'
+            : 'Your subscription order was rejected.',
+          'error'
+        );
+      }
+    }
+    prevOrderStatusRef.current = next;
+  }, [user, subscription, toast, lang]);
+
+  React.useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    let activeController: AbortController | null = null;
+    let backoffMs = 1500;
+
+    const connectStream = async () => {
+      if (cancelled) return;
+      const fbUser = auth.currentUser;
+      if (!fbUser) return;
+
+      activeController = new AbortController();
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch('/api/support/stream', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: activeController.signal,
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`Stream status ${res.status}`);
+        }
+        backoffMs = 1500;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let currentEvent = 'message';
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() || '';
+
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              const rawJson = line.slice(5).trim();
+              if (!rawJson) continue;
+              try {
+                const payload = JSON.parse(rawJson) as { subscription?: SubscriptionState };
+                if (currentEvent === 'subscription:updated' && payload.subscription) {
+                  applySubscriptionUpdate(payload.subscription);
+                }
+              } catch {
+                // Ignore malformed SSE payload
+              }
+            } else if (line === '') {
+              currentEvent = 'message';
+            }
+          }
+        }
+      } catch {
+        // Reconnect below unless cancelled
+      }
+
+      if (!cancelled) {
+        retryTimer = window.setTimeout(() => {
+          backoffMs = Math.min(backoffMs * 2, 15000);
+          void connectStream();
+        }, backoffMs);
+      }
+    };
+
+    void connectStream();
+
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      activeController?.abort();
+    };
+  }, [user, applySubscriptionUpdate]);
+
+  return null;
+}
 
 function AppContent({
   initialPlan = null,
@@ -129,6 +243,8 @@ function AppContent({
             onContinue={() => onClearPlan?.()}
           />
         );
+      case 'coaching-support':
+        return <SupportChatView />;
       case 'coaching-reports':
         return <CoachingReportsView />;
       case 'coaching-settings':
@@ -165,8 +281,6 @@ function AppContent({
         return <ParentPortalView />;
       case 'settings':
         return <SettingsView />;
-      case 'ecommerce':
-        return <EcommerceView />;
       default:
         return <CoachingOverviewView onNavigate={handleNavigate} />;
     }
@@ -284,6 +398,7 @@ function AuthGate() {
   return (
     <SmsProvider>
       <CoachingProvider>
+        <SubscriptionLiveSync />
         <AppContent
           key={user.id}
           initialPlan={pendingPlan}

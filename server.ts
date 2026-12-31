@@ -21,6 +21,13 @@ const EXTERNAL_ADMIN_API_KEY = (process.env.EXTERNAL_ADMIN_API_KEY || '').trim()
 const CALLBACK_SIGNING_SECRET = (process.env.CALLBACK_SIGNING_SECRET || '').trim();
 const DEFAULT_ADMIN_WEBHOOK_URL = 'https://newone-ufzy.onrender.com/api/integrations/orders';
 const ADMIN_WEBHOOK_URL = (process.env.ADMIN_WEBHOOK_URL || DEFAULT_ADMIN_WEBHOOK_URL).trim();
+const DEFAULT_ADMIN_CHAT_WEBHOOK_URL = 'https://newone-ufzy.onrender.com/api/integrations/chats';
+const ADMIN_CHAT_WEBHOOK_URL = (
+  process.env.ADMIN_CHAT_WEBHOOK_URL ||
+  (ADMIN_WEBHOOK_URL
+    ? ADMIN_WEBHOOK_URL.replace(/\/orders\/?$/i, '/chats')
+    : DEFAULT_ADMIN_CHAT_WEBHOOK_URL)
+).trim();
 
 const TRIAL_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -40,8 +47,8 @@ type CoachingPayMethod = 'Cash' | 'bKash' | 'Nagad' | 'Bank';
 
 const PLAN_CONFIG: Record<PlanId, { days: number; amount: number; currency: string; maxStudents: number | null }> = {
   starter: { days: 30, amount: 99, currency: 'BDT', maxStudents: 100 },
-  popular: { days: 180, amount: 299, currency: 'BDT', maxStudents: 250 },
-  unlimited: { days: 365, amount: 699, currency: 'BDT', maxStudents: null },
+  popular: { days: 180, amount: 299, currency: 'BDT', maxStudents: 300 },
+  unlimited: { days: 365, amount: 599, currency: 'BDT', maxStudents: null },
 };
 
 const TRIAL_MAX_STUDENTS = 50;
@@ -584,16 +591,36 @@ async function processOrderApproval(orderId: string): Promise<OrderTransitionRes
     .eq('id', existing.user_id);
   if (updUserErr) throw new Error(updUserErr.message);
 
+  const orderSummary = {
+    id: approvedRow.id,
+    status: 'approved',
+    plan: planId,
+    periodStart,
+    periodEnd,
+    reviewedAt: nowIso,
+  };
+
+  try {
+    const payments = await loadSubPayments(supabase!, existing.user_id);
+    const freshSub = computeSubscription(
+      {
+        ...(userRow as AppUserRow),
+        subscription_ends_at: periodEnd,
+        active_plan: planId,
+      },
+      payments
+    );
+    broadcastSupportEvent(existing.user_id, 'subscription:updated', {
+      order: orderSummary,
+      subscription: freshSub,
+    });
+  } catch (broadcastErr) {
+    console.warn('Could not broadcast subscription approval:', broadcastErr);
+  }
+
   return {
     ok: true,
-    order: {
-      id: approvedRow.id,
-      status: 'approved',
-      plan: planId,
-      periodStart,
-      periodEnd,
-      reviewedAt: nowIso,
-    },
+    order: orderSummary,
   };
 }
 
@@ -603,7 +630,7 @@ async function processOrderRejection(
 ): Promise<OrderTransitionResult> {
   const { data: existing, error: fetchErr } = await supabase!
     .from('subscription_payments')
-    .select('id, status')
+    .select('id, user_id, status')
     .eq('id', orderId)
     .maybeSingle();
   if (fetchErr) throw new Error(fetchErr.message);
@@ -638,15 +665,245 @@ async function processOrderRejection(
     return { ok: false, statusCode: 409, error: 'Order was already processed.', currentStatus: 'processed' };
   }
 
+  const orderSummary = {
+    id: rejectedRow.id,
+    status: 'rejected',
+    rejectionReason: rejectedRow.rejection_reason || null,
+    reviewedAt: nowIso,
+  };
+
+  try {
+    const { data: userRow } = await supabase!
+      .from('app_users')
+      .select('*')
+      .eq('id', existing.user_id)
+      .maybeSingle();
+    if (userRow) {
+      const payments = await loadSubPayments(supabase!, existing.user_id);
+      const freshSub = computeSubscription(userRow as AppUserRow, payments);
+      broadcastSupportEvent(existing.user_id, 'subscription:updated', {
+        order: orderSummary,
+        subscription: freshSub,
+      });
+    }
+  } catch (broadcastErr) {
+    console.warn('Could not broadcast subscription rejection:', broadcastErr);
+  }
+
   return {
     ok: true,
-    order: {
-      id: rejectedRow.id,
-      status: 'rejected',
-      rejectionReason: rejectedRow.rejection_reason || null,
-      reviewedAt: nowIso,
-    },
+    order: orderSummary,
   };
+}
+
+type SupportCategory = 'service_request' | 'support' | 'billing';
+
+function normalizeSupportCategory(raw: unknown): SupportCategory {
+  if (raw === 'support' || raw === 'billing' || raw === 'service_request') return raw;
+  return 'service_request';
+}
+
+function isMissingChatTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  return /support_threads|support_messages/i.test(err.message || '');
+}
+
+const supportSseClients = new Map<string, Set<Response>>();
+
+function subscribeSupportStream(userId: string, res: Response) {
+  let set = supportSseClients.get(userId);
+  if (!set) {
+    set = new Set<Response>();
+    supportSseClients.set(userId, set);
+  }
+  set.add(res);
+}
+
+function unsubscribeSupportStream(userId: string, res: Response) {
+  const set = supportSseClients.get(userId);
+  if (!set) return;
+  set.delete(res);
+  if (set.size === 0) {
+    supportSseClients.delete(userId);
+  }
+}
+
+function broadcastSupportEvent(userId: string, event: string, payload: unknown) {
+  const set = supportSseClients.get(userId);
+  if (!set || set.size === 0) return;
+  const serialized = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const client of set) {
+    if (!client.writableEnded) {
+      client.write(serialized);
+    }
+  }
+}
+
+async function notifyAdminChatWebhook(payload: Record<string, unknown>) {
+  if (!ADMIN_CHAT_WEBHOOK_URL) return;
+  const safeUrl = isSafeWebhookUrl(ADMIN_CHAT_WEBHOOK_URL);
+  if (!safeUrl) {
+    console.warn('WebKino chat POST skipped: ADMIN_CHAT_WEBHOOK_URL must be a valid public http/https URL.');
+    return;
+  }
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (EXTERNAL_ADMIN_API_KEY) {
+    headers['x-api-key'] = EXTERNAL_ADMIN_API_KEY;
+  }
+  try {
+    const resp = await fetch(safeUrl.toString(), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (resp.status === 404 && !process.env.ADMIN_CHAT_WEBHOOK_URL) {
+      // Target admin server may fetch via GET /api/admin/chats without an inbound /api/integrations/chats webhook
+      return;
+    }
+    if (!resp.ok) {
+      const respText = (await resp.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200);
+      console.warn(`WebKino chat webhook returned HTTP ${resp.status}: ${respText || '(empty body)'}`);
+    }
+  } catch (err) {
+    if (process.env.ADMIN_CHAT_WEBHOOK_URL) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`WebKino chat webhook network error: ${msg}`);
+    }
+  }
+}
+
+function mapSupportMessageRow(row: Record<string, unknown>) {
+  return {
+    id: String(row.id || ''),
+    userId: String(row.user_id || ''),
+    sender: row.sender === 'admin' ? 'admin' : 'customer',
+    senderName: String(row.sender_name || ''),
+    category: normalizeSupportCategory(row.category),
+    message: String(row.message || ''),
+    createdAt: String(row.created_at || ''),
+  };
+}
+
+function mapSupportThreadRow(row: Record<string, unknown>) {
+  return {
+    userId: String(row.user_id || ''),
+    userName: String(row.user_name || ''),
+    userEmail: String(row.user_email || ''),
+    status: row.status === 'resolved' ? 'resolved' : 'open',
+    lastMessage: String(row.last_message || ''),
+    lastSender: row.last_sender === 'admin' ? 'admin' : 'customer',
+    unreadForAdmin: Number(row.unread_for_admin || 0),
+    unreadForCustomer: Number(row.unread_for_customer || 0),
+    lastMessageAt: String(row.last_message_at || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
+}
+
+async function saveAdminChatReply(options: {
+  userId: string;
+  message: string;
+  adminName?: string;
+  category?: SupportCategory;
+}): Promise<
+  | { ok: true; message: ReturnType<typeof mapSupportMessageRow>; thread: ReturnType<typeof mapSupportThreadRow> }
+  | { ok: false; statusCode: number; error: string; code?: string }
+> {
+  const cleanUserId = options.userId.trim();
+  const cleanMsg = options.message.trim().slice(0, 2000);
+  const cleanAdminName = (options.adminName || 'WebKino Support').trim().slice(0, 80) || 'WebKino Support';
+  if (!cleanUserId) {
+    return { ok: false, statusCode: 400, error: 'Customer userId is required.' };
+  }
+  if (!cleanMsg) {
+    return { ok: false, statusCode: 400, error: 'Reply message cannot be empty.' };
+  }
+
+  const { data: userRow, error: userErr } = await supabase!
+    .from('app_users')
+    .select('id, name, email')
+    .eq('id', cleanUserId)
+    .maybeSingle();
+  if (userErr) return { ok: false, statusCode: 500, error: userErr.message };
+  if (!userRow) return { ok: false, statusCode: 404, error: 'Customer account not found.' };
+
+  const { data: existingThread, error: threadReadErr } = await supabase!
+    .from('support_threads')
+    .select('*')
+    .eq('user_id', cleanUserId)
+    .maybeSingle();
+  if (threadReadErr) {
+    if (isMissingChatTableError(threadReadErr)) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'CHAT_TABLES_MISSING',
+        error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+      };
+    }
+    return { ok: false, statusCode: 500, error: threadReadErr.message };
+  }
+
+  const nowIso = new Date().toISOString();
+  const msgRow = {
+    id: uid('cmsg'),
+    user_id: cleanUserId,
+    sender: 'admin' as const,
+    sender_name: cleanAdminName,
+    category: options.category || 'support',
+    message: cleanMsg,
+    created_at: nowIso,
+  };
+
+  const { data: insertedMsg, error: msgErr } = await supabase!
+    .from('support_messages')
+    .insert(msgRow)
+    .select('*')
+    .single();
+  if (msgErr) {
+    if (isMissingChatTableError(msgErr)) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'CHAT_TABLES_MISSING',
+        error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+      };
+    }
+    return { ok: false, statusCode: 500, error: msgErr.message };
+  }
+
+  const nextUnreadCustomer = Number(existingThread?.unread_for_customer || 0) + 1;
+  const threadRow = {
+    user_id: cleanUserId,
+    user_name: userRow.name || existingThread?.user_name || 'Customer',
+    user_email: userRow.email || existingThread?.user_email || '',
+    status: 'open',
+    last_message: cleanMsg.slice(0, 300),
+    last_sender: 'admin',
+    unread_for_admin: 0,
+    unread_for_customer: nextUnreadCustomer,
+    last_message_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  const { data: upsertedThread, error: threadErr } = await supabase!
+    .from('support_threads')
+    .upsert(threadRow, { onConflict: 'user_id' })
+    .select('*')
+    .single();
+  if (threadErr) return { ok: false, statusCode: 500, error: threadErr.message };
+
+  const mappedMsg = mapSupportMessageRow(insertedMsg as Record<string, unknown>);
+  const mappedThread = mapSupportThreadRow(upsertedThread as Record<string, unknown>);
+  broadcastSupportEvent(cleanUserId, 'chat:message', {
+    message: mappedMsg,
+    thread: mappedThread,
+  });
+
+  return { ok: true, message: mappedMsg, thread: mappedThread };
 }
 
 async function startServer() {
@@ -1080,6 +1337,34 @@ async function startServer() {
     }
 
     const event = typeof req.body?.event === 'string' ? req.body.event.trim().toLowerCase() : '';
+
+    if (event === 'chat.reply') {
+      const targetUserId =
+        typeof req.body?.user_id === 'string'
+          ? req.body.user_id.trim()
+          : typeof req.body?.customer_id === 'string'
+            ? req.body.customer_id.trim()
+            : '';
+      const replyText = typeof req.body?.message === 'string' ? req.body.message : '';
+      const adminName = typeof req.body?.admin_name === 'string' ? req.body.admin_name : undefined;
+      try {
+        const result = await saveAdminChatReply({
+          userId: targetUserId,
+          message: replyText,
+          adminName,
+        });
+        if (!result.ok) {
+          res.status(result.statusCode).json({ error: result.error, code: result.code });
+          return;
+        }
+        res.json({ ok: true, message: result.message, thread: result.thread });
+        return;
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Chat reply webhook error.' });
+        return;
+      }
+    }
+
     const externalOrderId =
       typeof req.body?.external_order_id === 'string' ? req.body.external_order_id.trim() : '';
     const status = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
@@ -1164,7 +1449,9 @@ async function startServer() {
             });
             const text = await resp.text().catch(() => '');
             if (!resp.ok) {
-              console.warn(`WebKino status GET failed — HTTP ${resp.status}: ${text.slice(0, 200)}`);
+              if (resp.status !== 404) {
+                console.warn(`WebKino status GET failed — HTTP ${resp.status}: ${text.slice(0, 200)}`);
+              }
             } else {
               try {
                 const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -1207,6 +1494,424 @@ async function startServer() {
         });
       } catch (err) {
         res.status(500).json({ error: err instanceof Error ? err.message : 'Status check error.' });
+      }
+    }
+  );
+
+  // --- Customer Dashboard <-> WebKino Admin Support & Service Request Chat ---
+  app.get(
+    '/api/support/unread',
+    requireSupabase,
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res) => {
+      try {
+        const { data, error } = await supabase!
+          .from('support_threads')
+          .select('unread_for_customer')
+          .eq('user_id', req.appUser!.id)
+          .maybeSingle();
+        if (error) {
+          if (isMissingChatTableError(error)) {
+            res.json({ unreadCount: 0, tablesMissing: true });
+            return;
+          }
+          throw new Error(error.message);
+        }
+        res.json({ unreadCount: Number(data?.unread_for_customer || 0), tablesMissing: false });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load unread count.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/support/messages',
+    requireSupabase,
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res) => {
+      const userId = req.appUser!.id;
+      try {
+        const [threadRes, msgsRes] = await Promise.all([
+          supabase!.from('support_threads').select('*').eq('user_id', userId).maybeSingle(),
+          supabase!
+            .from('support_messages')
+            .select('*')
+            .eq('user_id', userId)
+            .order('created_at', { ascending: true })
+            .limit(300),
+        ]);
+
+        const firstErr = threadRes.error || msgsRes.error;
+        if (firstErr) {
+          if (isMissingChatTableError(firstErr)) {
+            res.status(503).json({
+              code: 'CHAT_TABLES_MISSING',
+              error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+            });
+            return;
+          }
+          throw new Error(firstErr.message);
+        }
+
+        if (threadRes.data && Number(threadRes.data.unread_for_customer || 0) > 0) {
+          await supabase!
+            .from('support_threads')
+            .update({ unread_for_customer: 0, updated_at: new Date().toISOString() })
+            .eq('user_id', userId);
+        }
+
+        res.json({
+          thread: threadRes.data
+            ? {
+                ...mapSupportThreadRow(threadRes.data as Record<string, unknown>),
+                unreadForCustomer: 0,
+              }
+            : null,
+          messages: (msgsRes.data || []).map((r) => mapSupportMessageRow(r as Record<string, unknown>)),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load chat messages.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/support/read',
+    requireSupabase,
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res) => {
+      try {
+        const { error } = await supabase!
+          .from('support_threads')
+          .update({ unread_for_customer: 0, updated_at: new Date().toISOString() })
+          .eq('user_id', req.appUser!.id);
+        if (error && !isMissingChatTableError(error)) {
+          throw new Error(error.message);
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to mark chat read.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/support/messages',
+    requireSupabase,
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res) => {
+      const userId = req.appUser!.id;
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      const category = normalizeSupportCategory(req.body?.category);
+      if (!rawMessage) {
+        res.status(400).json({ error: 'Message cannot be empty.' });
+        return;
+      }
+      const cleanMessage = rawMessage.slice(0, 2000);
+
+      try {
+        const { data: existingThread, error: threadReadErr } = await supabase!
+          .from('support_threads')
+          .select('*')
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (threadReadErr) {
+          if (isMissingChatTableError(threadReadErr)) {
+            res.status(503).json({
+              code: 'CHAT_TABLES_MISSING',
+              error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+            });
+            return;
+          }
+          throw new Error(threadReadErr.message);
+        }
+
+        const nowIso = new Date().toISOString();
+        const msgRow = {
+          id: uid('cmsg'),
+          user_id: userId,
+          sender: 'customer' as const,
+          sender_name: req.appUser!.name || 'Customer',
+          category,
+          message: cleanMessage,
+          created_at: nowIso,
+        };
+
+        const { data: insertedMsg, error: insErr } = await supabase!
+          .from('support_messages')
+          .insert(msgRow)
+          .select('*')
+          .single();
+        if (insErr) {
+          if (isMissingChatTableError(insErr)) {
+            res.status(503).json({
+              code: 'CHAT_TABLES_MISSING',
+              error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+            });
+            return;
+          }
+          throw new Error(insErr.message);
+        }
+
+        const nextUnreadAdmin = Number(existingThread?.unread_for_admin || 0) + 1;
+        const threadRow = {
+          user_id: userId,
+          user_name: req.appUser!.name || 'Customer',
+          user_email: req.appUser!.email || '',
+          status: 'open',
+          last_message: cleanMessage.slice(0, 300),
+          last_sender: 'customer',
+          unread_for_admin: nextUnreadAdmin,
+          unread_for_customer: 0,
+          last_message_at: nowIso,
+          updated_at: nowIso,
+        };
+
+        const { data: upsertedThread, error: threadErr } = await supabase!
+          .from('support_threads')
+          .upsert(threadRow, { onConflict: 'user_id' })
+          .select('*')
+          .single();
+        if (threadErr) throw new Error(threadErr.message);
+
+        const mappedMsg = mapSupportMessageRow(insertedMsg as Record<string, unknown>);
+        const mappedThread = mapSupportThreadRow(upsertedThread as Record<string, unknown>);
+        broadcastSupportEvent(userId, 'chat:message', {
+          message: mappedMsg,
+          thread: mappedThread,
+        });
+
+        void notifyAdminChatWebhook({
+          event: 'chat.message',
+          source: 'student-management-system',
+          thread_id: userId,
+          customer_id: userId,
+          customer_name: req.appUser!.name,
+          customer_email: req.appUser!.email,
+          active_plan: req.appUser!.active_plan || null,
+          category,
+          message_id: mappedMsg.id,
+          sender: 'customer',
+          message: mappedMsg.message,
+          created_at: mappedMsg.createdAt,
+        });
+
+        res.status(201).json({ ok: true, message: mappedMsg, thread: mappedThread });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send message.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/support/stream',
+    requireSupabase,
+    requireFirebaseAuth,
+    (req: AuthedRequest, res) => {
+      const userId = req.appUser!.id;
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      subscribeSupportStream(userId, res);
+      res.write(`event: ready\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+      const keepAlive = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(': keepalive\n\n');
+        }
+      }, 25000);
+
+      req.on('close', () => {
+        clearInterval(keepAlive);
+        unsubscribeSupportStream(userId, res);
+      });
+    }
+  );
+
+  // --- External WebKino Admin Panel Chat API (protected by EXTERNAL_ADMIN_API_KEY) ---
+  app.get('/api/admin/chats', requireSupabase, requireExternalAdminApiKey, async (req, res) => {
+    try {
+      const statusFilter =
+        typeof req.query.status === 'string' && ['open', 'resolved'].includes(req.query.status)
+          ? req.query.status
+          : null;
+      const userFilter =
+        typeof req.query.userId === 'string' && req.query.userId.trim()
+          ? req.query.userId.trim()
+          : null;
+
+      let query = supabase!
+        .from('support_threads')
+        .select('*')
+        .order('last_message_at', { ascending: false })
+        .limit(200);
+      if (statusFilter) query = query.eq('status', statusFilter);
+      if (userFilter) query = query.eq('user_id', userFilter);
+
+      const { data: threads, error } = await query;
+      if (error) {
+        if (isMissingChatTableError(error)) {
+          res.status(503).json({
+            code: 'CHAT_TABLES_MISSING',
+            error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+          });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      const userIds = Array.from(new Set((threads || []).map((t) => String(t.user_id))));
+      const userMeta = new Map<string, { activePlan: string | null; subscriptionEndsAt: string | null }>();
+      if (userIds.length > 0) {
+        const { data: users } = await supabase!
+          .from('app_users')
+          .select('id, active_plan, subscription_ends_at')
+          .in('id', userIds);
+        for (const u of users || []) {
+          userMeta.set(String(u.id), {
+            activePlan: u.active_plan ? String(u.active_plan) : null,
+            subscriptionEndsAt: u.subscription_ends_at ? String(u.subscription_ends_at) : null,
+          });
+        }
+      }
+
+      res.json({
+        source: 'student-management-system',
+        threads: (threads || []).map((t) => {
+          const mapped = mapSupportThreadRow(t as Record<string, unknown>);
+          const meta = userMeta.get(mapped.userId);
+          return {
+            ...mapped,
+            activePlan: meta?.activePlan || null,
+            subscriptionEndsAt: meta?.subscriptionEndsAt || null,
+          };
+        }),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load admin chats.' });
+    }
+  });
+
+  app.get(
+    '/api/admin/chats/:userId/messages',
+    requireSupabase,
+    requireExternalAdminApiKey,
+    async (req, res) => {
+      const targetUserId = String(req.params.userId || '').trim();
+      if (!targetUserId) {
+        res.status(400).json({ error: 'userId is required.' });
+        return;
+      }
+      try {
+        const [threadRes, msgsRes] = await Promise.all([
+          supabase!.from('support_threads').select('*').eq('user_id', targetUserId).maybeSingle(),
+          supabase!
+            .from('support_messages')
+            .select('*')
+            .eq('user_id', targetUserId)
+            .order('created_at', { ascending: true })
+            .limit(300),
+        ]);
+
+        const firstErr = threadRes.error || msgsRes.error;
+        if (firstErr) {
+          if (isMissingChatTableError(firstErr)) {
+            res.status(503).json({
+              code: 'CHAT_TABLES_MISSING',
+              error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+            });
+            return;
+          }
+          throw new Error(firstErr.message);
+        }
+
+        if (threadRes.data && Number(threadRes.data.unread_for_admin || 0) > 0) {
+          await supabase!
+            .from('support_threads')
+            .update({ unread_for_admin: 0, updated_at: new Date().toISOString() })
+            .eq('user_id', targetUserId);
+        }
+
+        res.json({
+          source: 'student-management-system',
+          thread: threadRes.data
+            ? {
+                ...mapSupportThreadRow(threadRes.data as Record<string, unknown>),
+                unreadForAdmin: 0,
+              }
+            : null,
+          messages: (msgsRes.data || []).map((r) => mapSupportMessageRow(r as Record<string, unknown>)),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load thread messages.' });
+      }
+    }
+  );
+
+  const handleAdminChatReply = async (req: Request, res: Response) => {
+    const targetUserId = String(req.params.userId || '').trim();
+    const message = typeof req.body?.message === 'string' ? req.body.message : '';
+    const adminName =
+      typeof req.body?.adminName === 'string'
+        ? req.body.adminName
+        : typeof req.body?.admin_name === 'string'
+          ? req.body.admin_name
+          : undefined;
+    try {
+      const result = await saveAdminChatReply({ userId: targetUserId, message, adminName });
+      if (!result.ok) {
+        res.status(result.statusCode).json({ error: result.error, code: result.code });
+        return;
+      }
+      res.status(201).json({ ok: true, message: result.message, thread: result.thread });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send reply.' });
+    }
+  };
+
+  app.post('/api/admin/chats/:userId/reply', requireSupabase, requireExternalAdminApiKey, handleAdminChatReply);
+  app.post('/api/admin/chats/:userId/messages', requireSupabase, requireExternalAdminApiKey, handleAdminChatReply);
+
+  app.post(
+    '/api/admin/chats/:userId/status',
+    requireSupabase,
+    requireExternalAdminApiKey,
+    async (req, res) => {
+      const targetUserId = String(req.params.userId || '').trim();
+      const status = req.body?.status === 'resolved' ? 'resolved' : 'open';
+      if (!targetUserId) {
+        res.status(400).json({ error: 'userId is required.' });
+        return;
+      }
+      try {
+        const { data, error } = await supabase!
+          .from('support_threads')
+          .update({ status, updated_at: new Date().toISOString() })
+          .eq('user_id', targetUserId)
+          .select('*')
+          .maybeSingle();
+        if (error) {
+          if (isMissingChatTableError(error)) {
+            res.status(503).json({
+              code: 'CHAT_TABLES_MISSING',
+              error: 'Run the updated supabase/schema.sql (support_threads & support_messages) in Supabase SQL Editor.',
+            });
+            return;
+          }
+          throw new Error(error.message);
+        }
+        if (!data) {
+          res.status(404).json({ error: 'Chat thread not found.' });
+          return;
+        }
+        const mapped = mapSupportThreadRow(data as Record<string, unknown>);
+        broadcastSupportEvent(targetUserId, 'chat:status', { thread: mapped });
+        res.json({ ok: true, thread: mapped });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update thread status.' });
       }
     }
   );

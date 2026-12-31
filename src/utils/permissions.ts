@@ -113,7 +113,7 @@ export function canAccessNav(role: UserRole, section: NavSection): boolean {
     case 'settings':
       return role === 'super_admin' || role === 'admin';
     case 'ecommerce':
-      return role === 'super_admin' || role === 'admin';
+      return false;
     case 'coaching-overview':
     case 'coaching-students':
     case 'coaching-batches':
@@ -121,6 +121,7 @@ export function canAccessNav(role: UserRole, section: NavSection): boolean {
     case 'coaching-dues':
     case 'coaching-finance':
     case 'coaching-subscription':
+    case 'coaching-support':
     case 'coaching-reports':
     case 'coaching-settings':
       return role === 'super_admin' || role === 'admin' || role === 'accountant' || role === 'teacher';

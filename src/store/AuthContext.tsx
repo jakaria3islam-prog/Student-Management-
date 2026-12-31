@@ -30,8 +30,8 @@ const DEFAULT_CONFIG: AuthConfig = {
   trialDays: TRIAL_DAYS,
   plans: {
     starter: { days: 30, amount: 99, currency: 'BDT', maxStudents: 100 },
-    popular: { days: 180, amount: 299, currency: 'BDT', maxStudents: 250 },
-    unlimited: { days: 365, amount: 699, currency: 'BDT', maxStudents: null },
+    popular: { days: 180, amount: 299, currency: 'BDT', maxStudents: 300 },
+    unlimited: { days: 365, amount: 599, currency: 'BDT', maxStudents: null },
   },
 };
 
@@ -65,6 +65,7 @@ interface AuthContextValue {
     payerPhone?: string;
   }) => Promise<AuthActionResult>;
   checkOrderStatus: (orderId: string) => Promise<AuthActionResult>;
+  applySubscriptionUpdate: (sub: SubscriptionState) => void;
   refreshSession: () => Promise<void>;
   logout: () => Promise<void>;
   authedFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -410,6 +411,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [subscription?.isLocked, subscription?.isSubscribed, subscription?.subscriptionEndsAt, subscription?.trialEndsAt]);
 
+  const applySubscriptionUpdate = useCallback((sub: SubscriptionState) => {
+    setSubscription(sub);
+  }, []);
+
   const refreshSession = useCallback(async () => {
     if (!auth.currentUser) return;
     await syncProfileFromServer(auth.currentUser);
@@ -528,19 +533,68 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const checkOrderStatus: AuthContextValue['checkOrderStatus'] = async (orderId) => {
-    try {
-      const res = await authedFetch(`/api/subscription/orders/${encodeURIComponent(orderId)}/status`);
-      const data = (await res.json()) as { error?: string; subscription?: SubscriptionState };
-      if (!res.ok || !data.subscription) {
-        return { ok: false, error: data.error || 'Could not check order status.' };
+  const checkOrderStatus: AuthContextValue['checkOrderStatus'] = useCallback(
+    async (orderId) => {
+      try {
+        const res = await authedFetch(`/api/subscription/orders/${encodeURIComponent(orderId)}/status`);
+        const data = (await res.json()) as { error?: string; subscription?: SubscriptionState };
+        if (!res.ok || !data.subscription) {
+          return { ok: false, error: data.error || 'Could not check order status.' };
+        }
+        setSubscription(data.subscription);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: lang === 'bn' ? 'নেটওয়ার্ক সমস্যা।' : 'Network error.' };
       }
-      setSubscription(data.subscription);
-      return { ok: true };
-    } catch {
-      return { ok: false, error: lang === 'bn' ? 'নেটওয়ার্ক সমস্যা।' : 'Network error.' };
-    }
-  };
+    },
+    [authedFetch, lang]
+  );
+
+  const pendingOrderIdsKey = (subscription?.payments || [])
+    .filter((p) => (p.status || 'approved') === 'pending')
+    .map((p) => p.id)
+    .join(',');
+
+  // Automatic zero-refresh background sync whenever any subscription order is pending
+  useEffect(() => {
+    if (!user || !pendingOrderIdsKey) return;
+    const pendingIds = pendingOrderIdsKey.split(',').filter(Boolean);
+    if (pendingIds.length === 0) return;
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollPending = async () => {
+      if (cancelled || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
+      try {
+        for (const orderId of pendingIds) {
+          if (cancelled) break;
+          await checkOrderStatus(orderId);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pollPending();
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollPending();
+    }, 5000);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [user, pendingOrderIdsKey, checkOrderStatus]);
 
   const logout = async () => {
     const prevUid = user?.id;
@@ -580,6 +634,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         checkEmailVerified,
         activateSubscription,
         checkOrderStatus,
+        applySubscriptionUpdate,
         refreshSession,
         logout,
         authedFetch,

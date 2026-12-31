@@ -584,8 +584,15 @@ export function SubscriptionView({
 
       {/* Payment History */}
       <div className="bg-white border border-[#E5E7F0] rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#E5E7F0]">
+        <div className="px-5 py-4 border-b border-[#E5E7F0] flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-[#141233]">{t('subscriptionHistory')}</h3>
+          {subscription.payments.some((p) => (p.status || 'approved') === 'pending') && (
+            <span className="text-xs font-medium text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-2.5 py-1">
+              {lang === 'bn'
+                ? 'এডমিন অনুমোদন করলে পেজ রিফ্রেশ ছাড়াই স্বয়ংক্রিয়ভাবে চালু হবে'
+                : 'Activates automatically without page refresh once approved by admin'}
+            </span>
+          )}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">

@@ -274,6 +274,7 @@ const DICT = {
 
   // Subscription & Trial Lock
   navSubscription: { bn: 'সাবস্ক্রিপশন', en: 'Subscription' },
+  navSupportChat: { bn: 'WhatsApp সাপোর্ট', en: 'WhatsApp Support' },
   freeTrialActive: { bn: 'ফ্রি ট্রায়াল চলছে', en: 'Free Trial Active' },
   subscriptionActive: { bn: 'সাবস্ক্রিপশন বাকি', en: 'Subscription Left' },
   trialExpiredTitle: { bn: 'সাবস্ক্রিপশন শেষ হয়ে গেছে', en: 'Your Subscription Has Ended' },

@@ -146,6 +146,36 @@ CREATE TABLE IF NOT EXISTS public.coaching_expenses (
 CREATE INDEX IF NOT EXISTS idx_coaching_expenses_owner_date
   ON public.coaching_expenses (owner_id, date DESC);
 
+-- 9. Customer <-> WebKino Admin support & service-request chat
+CREATE TABLE IF NOT EXISTS public.support_threads (
+  user_id text PRIMARY KEY REFERENCES public.app_users(id) ON DELETE CASCADE,
+  user_name text NOT NULL DEFAULT '',
+  user_email text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+  last_message text NOT NULL DEFAULT '',
+  last_sender text NOT NULL DEFAULT 'customer' CHECK (last_sender IN ('customer', 'admin')),
+  unread_for_admin integer NOT NULL DEFAULT 0 CHECK (unread_for_admin >= 0),
+  unread_for_customer integer NOT NULL DEFAULT 0 CHECK (unread_for_customer >= 0),
+  last_message_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_threads_last_msg
+  ON public.support_threads (last_message_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.support_messages (
+  id text PRIMARY KEY,
+  user_id text NOT NULL REFERENCES public.app_users(id) ON DELETE CASCADE,
+  sender text NOT NULL CHECK (sender IN ('customer', 'admin')),
+  sender_name text NOT NULL DEFAULT '',
+  category text NOT NULL DEFAULT 'service_request' CHECK (category IN ('service_request', 'support', 'billing')),
+  message text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_messages_user_created
+  ON public.support_messages (user_id, created_at ASC);
+
 -- Lock down direct public/anon access with RLS enabled (no anon policies).
 -- All reads/writes go through the authenticated Express server using SUPABASE_SECRET_KEY
 -- after verifying the caller's Firebase Auth ID token and 15-day trial/subscription status.
@@ -157,3 +187,5 @@ ALTER TABLE public.coaching_students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.coaching_monthly_fees ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.coaching_payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.coaching_expenses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.support_threads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.support_messages ENABLE ROW LEVEL SECURITY;

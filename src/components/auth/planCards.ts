@@ -69,7 +69,7 @@ export const PLAN_CARDS: CardSpec[] = [
     durationBn: '/ ৬ মাস',
     durationEn: '/ 6 months',
     featuresBn: [
-      'সর্বোচ্চ ২৫০ জন শিক্ষার্থী যুক্ত করার সুবিধা',
+      'সর্বোচ্চ ৩০০ জন শিক্ষার্থী যুক্ত করার সুবিধা',
       'আনলিমিটেড ব্যাচ ও বিষয় পরিচালনা',
       'মাসিক ফি ও একাধিক আংশিক পেমেন্ট লগ',
       'বকেয়া ফি তালিকা ও দ্রুত Paid মার্ক করা',
@@ -80,7 +80,7 @@ export const PLAN_CARDS: CardSpec[] = [
       'বাংলা ও ইংরেজি দুই ভাষায় ব্যবহার',
     ],
     featuresEn: [
-      'Add up to 250 active students',
+      'Add up to 300 active students',
       'Unlimited batches & subjects',
       'Monthly fee & multi-partial payment log',
       'Due tracker with quick Mark as Paid',

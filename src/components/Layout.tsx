@@ -8,8 +8,8 @@ import {
   Lock,
   LogOut,
   Menu,
+  MessageSquare,
   ShieldCheck,
-  ShoppingBag,
   Users,
   Wallet,
   X,
@@ -38,6 +38,7 @@ const COACHING_NAV: NavItem[] = [
   { id: 'coaching-dues', labelKey: 'navDueFees', icon: CalendarClock },
   { id: 'coaching-finance', labelKey: 'navFinance', icon: Wallet },
   { id: 'coaching-subscription', labelKey: 'navSubscription', icon: ShieldCheck },
+  { id: 'coaching-support', labelKey: 'navSupportChat', icon: MessageSquare },
 ];
 
 export function AppShell({
@@ -63,12 +64,10 @@ export function AppShell({
   const isLocked = Boolean(subscription?.isLocked);
   const coachingDueCount = feeSummaries.filter((f) => f.dueAmount > 0).length;
   const visibleCoachingNav = COACHING_NAV.filter((item) => canAccessNav(currentUser.role, item.id));
-  const showStorefront = canAccessNav(currentUser.role, 'ecommerce');
 
   const getActiveTitle = (): string => {
     const found = COACHING_NAV.find((i) => i.id === active);
     if (found) return t(found.labelKey);
-    if (active === 'ecommerce') return t('storefrontTitle');
     return t('navOverview');
   };
 
@@ -105,29 +104,6 @@ export function AppShell({
       </div>
 
       <div className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-        {showStorefront && (
-          <div>
-            <p className="px-3 mb-2 text-[11px] font-medium text-white/50">{t('platform')}</p>
-            <button
-              type="button"
-              onClick={() => handleSelect('ecommerce')}
-              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors cursor-pointer ${
-                isLocked
-                  ? 'text-white/55 hover:text-white/85 hover:bg-white/10'
-                  : active === 'ecommerce'
-                    ? 'bg-[#F25C05] text-white'
-                    : 'text-white/80 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <ShoppingBag className="h-4 w-4 shrink-0" />
-                <span className="truncate">{t('storefront')}</span>
-              </span>
-              {isLocked && <Lock className="h-3.5 w-3.5 text-[#FCA5A5] shrink-0" />}
-            </button>
-          </div>
-        )}
-
         {visibleCoachingNav.length > 0 && (
           <div>
             <p className="px-3 mb-2 text-[11px] font-medium text-white/50">{t('coachingManagement')}</p>

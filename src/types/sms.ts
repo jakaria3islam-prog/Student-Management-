@@ -352,6 +352,7 @@ export type NavSection =
   | 'coaching-dues'
   | 'coaching-finance'
   | 'coaching-subscription'
+  | 'coaching-support'
   | 'coaching-reports'
   | 'coaching-settings';
 
