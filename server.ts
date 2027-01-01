@@ -307,27 +307,35 @@ async function ensureAppUser(client: SupabaseClient, fb: VerifiedFirebaseToken):
     active_plan: null,
   };
 
-  const { data: inserted, error: insertErr } = await client
+  const { error: insertErr } = await client
     .from('app_users')
-    .insert(newRow)
-    .select('*')
-    .single();
+    .upsert(newRow, { onConflict: 'id', ignoreDuplicates: true });
   if (insertErr) throw new Error(insertErr.message);
 
+  const { data: inserted, error: refetchErr } = await client
+    .from('app_users')
+    .select('*')
+    .eq('id', fb.uid)
+    .single();
+  if (refetchErr || !inserted) throw new Error(refetchErr?.message || 'Could not create user profile.');
+
   // Initialize coaching settings row for the new owner
-  await client.from('coaching_settings').upsert({
-    owner_id: fb.uid,
-    center_name: `${fb.name} Coaching Center`,
-    tagline: 'Focused Academic Coaching & Tuition Care',
-    owner_name: fb.name,
-    address: '',
-    phone: '',
-    email: fb.email,
-    currency_symbol: '৳',
-    currency_code: 'BDT',
-    student_counter: 0,
-    receipt_counter: 0,
-  });
+  await client.from('coaching_settings').upsert(
+    {
+      owner_id: fb.uid,
+      center_name: `${fb.name} Coaching Center`,
+      tagline: 'Focused Academic Coaching & Tuition Care',
+      owner_name: fb.name,
+      address: '',
+      phone: '',
+      email: fb.email,
+      currency_symbol: '৳',
+      currency_code: 'BDT',
+      student_counter: 0,
+      receipt_counter: 0,
+    },
+    { onConflict: 'owner_id', ignoreDuplicates: true }
+  );
 
   return inserted as AppUserRow;
 }
@@ -2726,6 +2734,7 @@ async function startServer() {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get(/^(?!\/api\/).*/, (_req, res) => {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

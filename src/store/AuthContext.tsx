@@ -1,11 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   reload,
   sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User as FirebaseUser,
@@ -94,8 +96,12 @@ function mapFirebaseAuthError(error: unknown, lang: 'bn' | 'en'): string {
         return 'ব্রাউজার পপআপ ব্লক করেছে। পপআপ অনুমতি দিয়ে আবার চেষ্টা করুন।';
       case 'auth/operation-not-allowed':
         return 'Firebase Console-এ Google অথবা Email/Password লগইন চালু করা হয়নি।';
-      case 'auth/unauthorized-domain':
-        return 'Firebase Authentication → Settings → Authorized domains-এ এই সাইটের ডোমেইন যোগ করুন।';
+      case 'auth/unauthorized-domain': {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        return host
+          ? `Firebase Authentication → Settings → Authorized domains-এ "${host}" ডোমেইনটি যোগ করুন।`
+          : 'Firebase Authentication → Settings → Authorized domains-এ এই সাইটের ডোমেইন যোগ করুন।';
+      }
       case 'auth/too-many-requests':
         return 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।';
       case 'auth/network-request-failed':
@@ -121,8 +127,12 @@ function mapFirebaseAuthError(error: unknown, lang: 'bn' | 'en'): string {
       return 'Popup was blocked by your browser. Please allow popups and try again.';
     case 'auth/operation-not-allowed':
       return 'Enable Google and Email/Password sign-in in your Firebase Console.';
-    case 'auth/unauthorized-domain':
-      return 'Add this domain to Firebase Authentication → Settings → Authorized domains.';
+    case 'auth/unauthorized-domain': {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      return host
+        ? `Add "${host}" to Firebase Authentication → Settings → Authorized domains.`
+        : 'Add this domain to Firebase Authentication → Settings → Authorized domains.';
+    }
     case 'auth/too-many-requests':
       return 'Too many attempts. Please wait a moment and try again.';
     case 'auth/network-request-failed':
@@ -144,6 +154,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [showPricingGate, setShowPricingGate] = useState(false);
   const [serverBanner, setServerBanner] = useState<string | null>(null);
   const lastAuthUidRef = React.useRef<string | null>(null);
+  const inFlightSyncRef = React.useRef<{ uid: string; promise: Promise<{ sub: SubscriptionState | null; error?: string }> } | null>(null);
 
   const requiresEmailVerification = (fbUser: FirebaseUser): boolean => {
     const isGoogle = fbUser.providerData.some((p) => p.providerId === 'google.com');
@@ -220,97 +231,120 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const syncProfileFromServer = useCallback(
-    async (fbUser: FirebaseUser): Promise<SubscriptionState | null> => {
-      try {
-        const idToken = await fbUser.getIdToken();
-        const res = await fetch(apiUrl('/api/me'), {
-          headers: { Authorization: `Bearer ${idToken}` },
-        });
-        const data = (await res.json()) as {
-          error?: string;
-          code?: string;
-          user?: AuthUser;
-          subscription?: SubscriptionState;
-        };
-        if (res.status === 503 && data.code === 'SUPABASE_NOT_CONFIGURED') {
-          setSupabaseReady(false);
-          setServerBanner(
-            lang === 'bn'
-              ? 'Supabase ডেটাবেস এখনো কনফিগার করা হয়নি। Settings → Secrets-এ SUPABASE_URL ও SUPABASE_SECRET_KEY যোগ করুন।'
-              : 'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in Settings → Secrets.'
-          );
-          const fallbackSub: SubscriptionState = {
-            status: 'trial',
-            isLocked: false,
-            isSubscribed: false,
-            isTrialActive: true,
-            trialDaysTotal: TRIAL_DAYS,
-            trialEndsAt: new Date(Date.now() + TRIAL_DAYS * DAY_MS).toISOString(),
-            subscriptionEndsAt: null,
-            activePlan: null,
-            maxStudents: TRIAL_MAX_STUDENTS,
-            daysRemaining: TRIAL_DAYS,
-            payments: [],
-          };
-          setUser({
-            id: fbUser.uid,
-            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
-            email: fbUser.email || '',
-            avatar: fbUser.photoURL || undefined,
-            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
-              ? 'google'
-              : 'email',
-            createdAt: new Date().toISOString(),
-          });
-          setSubscription(fallbackSub);
-          return fallbackSub;
-        }
-        if (!res.ok || !data.user || !data.subscription) {
-          setServerBanner(
-            data.error ||
-              (lang === 'bn'
-                ? 'Supabase ডেটাবেস থেকে তথ্য লোড করা যায়নি। supabase/schema.sql চালানো হয়েছে কিনা যাচাই করুন।'
-                : 'Could not load profile from Supabase. Make sure supabase/schema.sql has been executed.')
-          );
-          const fallbackSub: SubscriptionState = {
-            status: 'trial',
-            isLocked: false,
-            isSubscribed: false,
-            isTrialActive: true,
-            trialDaysTotal: TRIAL_DAYS,
-            trialEndsAt: new Date(Date.now() + TRIAL_DAYS * DAY_MS).toISOString(),
-            subscriptionEndsAt: null,
-            activePlan: null,
-            maxStudents: TRIAL_MAX_STUDENTS,
-            daysRemaining: TRIAL_DAYS,
-            payments: [],
-          };
-          setUser({
-            id: fbUser.uid,
-            name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
-            email: fbUser.email || '',
-            avatar: fbUser.photoURL || undefined,
-            provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
-              ? 'google'
-              : 'email',
-            createdAt: new Date().toISOString(),
-          });
-          setSubscription(fallbackSub);
-          return fallbackSub;
-        }
-        setSupabaseReady(true);
-        setServerBanner(null);
-        setUser(data.user);
-        setSubscription(data.subscription);
-        return data.subscription;
-      } catch {
-        setServerBanner(
-          lang === 'bn'
-            ? 'সার্ভারের সাথে সংযোগ করা যায়নি।'
-            : 'Could not connect to the backend server.'
-        );
-        return null;
+    async (fbUser: FirebaseUser): Promise<{ sub: SubscriptionState | null; error?: string }> => {
+      if (inFlightSyncRef.current && inFlightSyncRef.current.uid === fbUser.uid) {
+        return inFlightSyncRef.current.promise;
       }
+
+      const runSync = async (): Promise<{ sub: SubscriptionState | null; error?: string }> => {
+        const buildFallbackSub = (): SubscriptionState => ({
+          status: 'trial',
+          isLocked: false,
+          isSubscribed: false,
+          isTrialActive: true,
+          trialDaysTotal: TRIAL_DAYS,
+          trialEndsAt: new Date(Date.now() + TRIAL_DAYS * DAY_MS).toISOString(),
+          subscriptionEndsAt: null,
+          activePlan: null,
+          maxStudents: TRIAL_MAX_STUDENTS,
+          daysRemaining: TRIAL_DAYS,
+          payments: [],
+        });
+
+        const buildFallbackUser = (): AuthUser => ({
+          id: fbUser.uid,
+          name: fbUser.displayName || fbUser.email?.split('@')[0] || 'User',
+          email: fbUser.email || '',
+          avatar: fbUser.photoURL || undefined,
+          provider: fbUser.providerData.some((p) => p.providerId === 'google.com')
+            ? 'google'
+            : 'email',
+          createdAt: new Date().toISOString(),
+        });
+
+        try {
+          const idToken = await fbUser.getIdToken();
+          const meUrl = apiUrl('/api/me');
+          let res: Response;
+          try {
+            res = await fetch(meUrl, {
+              headers: { Authorization: `Bearer ${idToken}` },
+            });
+          } catch {
+            // Retry once after brief pause (handles Render cold-start/transient network hiccup)
+            await new Promise((r) => setTimeout(r, 1500));
+            res = await fetch(meUrl, {
+              headers: { Authorization: `Bearer ${idToken}` },
+            });
+          }
+
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('application/json')) {
+            const msg =
+              lang === 'bn'
+                ? 'ব্যাকএন্ড সার্ভারের সাথে সংযোগ হয়নি (Netlify-তে VITE_API_BASE_URL হিসেবে আপনার Render সার্ভার URL সেট করুন)।'
+                : 'Backend API returned HTML instead of JSON. Set VITE_API_BASE_URL in Netlify to your Render server URL.';
+            setServerBanner(msg);
+            return { sub: null, error: msg };
+          }
+
+          const data = (await res.json()) as {
+            error?: string;
+            code?: string;
+            user?: AuthUser;
+            subscription?: SubscriptionState;
+          };
+          if (res.status === 503 && data.code === 'SUPABASE_NOT_CONFIGURED') {
+            setSupabaseReady(false);
+            setServerBanner(
+              lang === 'bn'
+                ? 'Supabase ডেটাবেস এখনো কনফিগার করা হয়নি। Settings → Secrets-এ SUPABASE_URL ও SUPABASE_SECRET_KEY যোগ করুন।'
+                : 'Supabase is not configured yet. Add SUPABASE_URL and SUPABASE_SECRET_KEY in Settings → Secrets.'
+            );
+            const fallbackSub = buildFallbackSub();
+            setUser(buildFallbackUser());
+            setSubscription(fallbackSub);
+            return { sub: fallbackSub };
+          }
+          if (!res.ok || !data.user || !data.subscription) {
+            if (res.status === 401) {
+              const errMsg = data.error || (lang === 'bn' ? 'সেশন যাচাই করা যায়নি। আবার চেষ্টা করুন।' : 'Session verification failed. Please try again.');
+              setServerBanner(errMsg);
+              return { sub: null, error: errMsg };
+            }
+            setServerBanner(
+              data.error ||
+                (lang === 'bn'
+                  ? 'Supabase ডেটাবেস থেকে তথ্য লোড করা যায়নি। supabase/schema.sql চালানো হয়েছে কিনা যাচাই করুন।'
+                  : 'Could not load profile from Supabase. Make sure supabase/schema.sql has been executed.')
+            );
+            const fallbackSub = buildFallbackSub();
+            setUser(buildFallbackUser());
+            setSubscription(fallbackSub);
+            return { sub: fallbackSub };
+          }
+          setSupabaseReady(true);
+          setServerBanner(null);
+          setUser(data.user);
+          setSubscription(data.subscription);
+          return { sub: data.subscription };
+        } catch {
+          const msg =
+            lang === 'bn'
+              ? 'সার্ভারের সাথে সংযোগ করা যায়নি। Render ব্যাকএন্ড চালু আছে এবং Netlify-তে VITE_API_BASE_URL ঠিক আছে কিনা দেখুন।'
+              : 'Could not connect to backend server. Check that your Render server is running and VITE_API_BASE_URL is set.';
+          setServerBanner(msg);
+          return { sub: null, error: msg };
+        } finally {
+          if (inFlightSyncRef.current?.uid === fbUser.uid) {
+            inFlightSyncRef.current = null;
+          }
+        }
+      };
+
+      const promise = runSync();
+      inFlightSyncRef.current = { uid: fbUser.uid, promise };
+      return promise;
     },
     [lang]
   );
@@ -337,6 +371,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     setShowPricingGate(!alreadySeen);
   }, []);
+
+  useEffect(() => {
+    getRedirectResult(auth).catch((err) => {
+      const code = (err as { code?: string })?.code || '';
+      if (code && code !== 'auth/no-current-user') {
+        setServerBanner(mapFirebaseAuthError(err, lang));
+      }
+    });
+  }, [lang]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
@@ -371,7 +414,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUnverifiedEmail(null);
       const isNewSessionUser = lastAuthUidRef.current !== fbUser.uid;
       lastAuthUidRef.current = fbUser.uid;
-      const sub = await syncProfileFromServer(fbUser);
+      const { sub } = await syncProfileFromServer(fbUser);
       if (isNewSessionUser) {
         applyPostAuthGate(fbUser.uid, sub, false);
       }
@@ -453,7 +496,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       setNeedsEmailVerification(false);
       setUnverifiedEmail(null);
-      const sub = await syncProfileFromServer(cred.user);
+      const { sub, error } = await syncProfileFromServer(cred.user);
+      if (!sub && error) {
+        return { ok: false, error };
+      }
       applyPostAuthGate(cred.user.uid, sub, true);
       return { ok: true };
     } catch (err) {
@@ -466,10 +512,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const cred = await signInWithPopup(auth, googleProvider);
       setNeedsEmailVerification(false);
       setUnverifiedEmail(null);
-      const sub = await syncProfileFromServer(cred.user);
+      const { sub, error } = await syncProfileFromServer(cred.user);
+      if (!sub && error) {
+        return { ok: false, error };
+      }
       applyPostAuthGate(cred.user.uid, sub, true);
       return { ok: true };
     } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return { ok: true };
+        } catch (redirectErr) {
+          return { ok: false, error: mapFirebaseAuthError(redirectErr, lang) };
+        }
+      }
       return { ok: false, error: mapFirebaseAuthError(err, lang) };
     }
   };
@@ -506,7 +567,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setNeedsEmailVerification(false);
       setUnverifiedEmail(null);
       lastAuthUidRef.current = current.uid;
-      const sub = await syncProfileFromServer(current);
+      const { sub, error } = await syncProfileFromServer(current);
+      if (!sub && error) {
+        return { ok: false, error };
+      }
       applyPostAuthGate(current.uid, sub, true);
       return { ok: true };
     } catch (err) {
@@ -642,7 +706,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         authedFetch,
       }}
     >
-      {serverBanner && user && (
+      {serverBanner && (
         <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:max-w-md z-50 bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl px-4 py-3 text-xs shadow-lg leading-relaxed">
           {serverBanner}
         </div>

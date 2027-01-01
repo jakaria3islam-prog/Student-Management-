@@ -156,6 +156,12 @@ export function AuthScreen({ initialMode = 'login', selectedPlan = null, onBackH
             </button>
           </div>
 
+          {error && (
+            <p className="mb-4 text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2 leading-relaxed">
+              {error}
+            </p>
+          )}
+
           {/* Google Sign-In */}
           <button
             type="button"
@@ -243,12 +249,6 @@ export function AuthScreen({ initialMode = 'login', selectedPlan = null, onBackH
                 />
               </div>
             </div>
-
-            {error && (
-              <p className="text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2 leading-relaxed">
-                {error}
-              </p>
-            )}
 
             <button
               type="submit"
