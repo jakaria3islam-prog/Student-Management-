@@ -521,6 +521,91 @@ async function notifyAdminWebhook(payload: Record<string, unknown>) {
   }
 }
 
+const PENDING_ORDER_STATUSES = new Set([
+  'pending',
+  'processing',
+  'in_review',
+  'under_review',
+  'submitted',
+  'waiting',
+  'awaiting_approval',
+  'unpaid',
+]);
+
+const APPROVED_ORDER_STATUSES = new Set([
+  'approved',
+  'accepted',
+  'confirmed',
+  'active',
+  'completed',
+  'paid',
+  'verified',
+  'success',
+]);
+
+const REJECTED_ORDER_STATUSES = new Set([
+  'rejected',
+  'cancelled',
+  'canceled',
+  'declined',
+  'failed',
+  'denied',
+]);
+
+function interpretOrderDecision(
+  payload: Record<string, unknown>,
+  source: 'webhook' | 'poll'
+): 'approve' | 'reject' | 'pending' | 'unknown' {
+  const event = typeof payload.event === 'string' ? payload.event.trim().toLowerCase() : '';
+  const rawStatus =
+    typeof payload.status === 'string'
+      ? payload.status
+      : typeof payload.order_status === 'string'
+        ? payload.order_status
+        : typeof payload.payment_status === 'string'
+          ? payload.payment_status
+          : '';
+  const status = rawStatus.trim().toLowerCase();
+  const approvedRaw = payload.approved !== undefined ? payload.approved : payload.is_approved;
+  const approvedTrue =
+    approvedRaw === true || approvedRaw === 'true' || approvedRaw === 1 || approvedRaw === '1';
+  const approvedFalse =
+    approvedRaw === false || approvedRaw === 'false' || approvedRaw === 0 || approvedRaw === '0';
+
+  if (
+    event === 'order.approved' ||
+    event === 'order_approved' ||
+    event === 'payment.approved' ||
+    event === 'approved' ||
+    APPROVED_ORDER_STATUSES.has(status) ||
+    approvedTrue
+  ) {
+    return 'approve';
+  }
+
+  if (
+    event === 'order.rejected' ||
+    event === 'order_rejected' ||
+    event === 'order.cancelled' ||
+    event === 'order.canceled' ||
+    event === 'payment.rejected' ||
+    event === 'rejected' ||
+    REJECTED_ORDER_STATUSES.has(status)
+  ) {
+    return 'reject';
+  }
+
+  if (PENDING_ORDER_STATUSES.has(status)) {
+    return 'pending';
+  }
+
+  if (source === 'webhook' && approvedFalse && !status) {
+    return 'reject';
+  }
+
+  return approvedFalse ? 'pending' : 'unknown';
+}
+
 type OrderTransitionResult =
   | { ok: true; order: Record<string, unknown> }
   | { ok: false; statusCode: number; error: string; currentStatus?: string };
@@ -536,11 +621,11 @@ async function processOrderApproval(orderId: string): Promise<OrderTransitionRes
     return { ok: false, statusCode: 404, error: 'Order not found.' };
   }
   const currentStatus = existing.status || 'approved';
-  if (currentStatus !== 'pending') {
+  if (currentStatus === 'approved') {
     return {
       ok: false,
       statusCode: 409,
-      error: `Order is already ${currentStatus}.`,
+      error: 'Order is already approved.',
       currentStatus,
     };
   }
@@ -571,7 +656,7 @@ async function processOrderApproval(orderId: string): Promise<OrderTransitionRes
   const periodStart = new Date(startMs).toISOString();
   const periodEnd = new Date(endMs).toISOString();
 
-  // Atomic transition from pending -> approved so duplicate callbacks cannot double-extend
+  // Atomic transition from pending/rejected -> approved so duplicate callbacks cannot double-extend
   const { data: approvedRow, error: approveErr } = await supabase!
     .from('subscription_payments')
     .update({
@@ -582,7 +667,7 @@ async function processOrderApproval(orderId: string): Promise<OrderTransitionRes
       rejection_reason: null,
     })
     .eq('id', orderId)
-    .eq('status', 'pending')
+    .in('status', ['pending', 'rejected'])
     .select('*')
     .maybeSingle();
   if (approveErr) throw new Error(approveErr.message);
@@ -1396,35 +1481,43 @@ async function startServer() {
     }
 
     const externalOrderId =
-      typeof req.body?.external_order_id === 'string' ? req.body.external_order_id.trim() : '';
-    const status = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
-    const approvedFlag = req.body?.approved;
+      typeof req.body?.external_order_id === 'string'
+        ? req.body.external_order_id.trim()
+        : typeof req.body?.order_id === 'string'
+          ? req.body.order_id.trim()
+          : '';
     const adminNotes =
-      typeof req.body?.admin_notes === 'string' ? req.body.admin_notes.trim().slice(0, 240) : null;
+      typeof req.body?.admin_notes === 'string'
+        ? req.body.admin_notes.trim().slice(0, 240)
+        : typeof req.body?.rejection_reason === 'string'
+          ? req.body.rejection_reason.trim().slice(0, 240)
+          : null;
 
     if (!externalOrderId) {
       res.status(400).json({ error: 'external_order_id is required.' });
       return;
     }
 
-    const isApprove =
-      event === 'order.approved' || approvedFlag === true || status === 'approved';
-    const isReject =
-      event === 'order.rejected' ||
-      approvedFlag === false ||
-      status === 'rejected' ||
-      status === 'cancelled' ||
-      status === 'canceled';
+    const decision = interpretOrderDecision((req.body || {}) as Record<string, unknown>, 'webhook');
+    console.log(
+      `WebKino webhook received for ${externalOrderId}: decision=${decision} event=${String(req.body?.event ?? '')} status=${String(req.body?.status ?? '')} approved=${String(req.body?.approved ?? '')}`
+    );
 
-    if (!isApprove && !isReject) {
+    if (decision === 'pending') {
+      res.json({ ok: true, external_order_id: externalOrderId, status: 'pending' });
+      return;
+    }
+
+    if (decision !== 'approve' && decision !== 'reject') {
       res.status(400).json({ error: 'Unrecognized callback event/status.' });
       return;
     }
 
     try {
-      const result = isApprove
-        ? await processOrderApproval(externalOrderId)
-        : await processOrderRejection(externalOrderId, adminNotes);
+      const result =
+        decision === 'approve'
+          ? await processOrderApproval(externalOrderId)
+          : await processOrderRejection(externalOrderId, adminNotes);
 
       if (!result.ok) {
         if (result.statusCode === 409) {
@@ -1436,7 +1529,7 @@ async function startServer() {
         return;
       }
 
-      console.log(`WebKino callback processed: ${externalOrderId} -> ${isApprove ? 'approved' : 'rejected'}`);
+      console.log(`WebKino callback processed: ${externalOrderId} -> ${decision === 'approve' ? 'approved' : 'rejected'}`);
       res.json({ ok: true, external_order_id: externalOrderId, order: result.order });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Callback processing error.' });
@@ -1489,8 +1582,6 @@ async function startServer() {
                 const nested = (parsed.order && typeof parsed.order === 'object'
                   ? (parsed.order as Record<string, unknown>)
                   : parsed);
-                const rStatus = typeof nested.status === 'string' ? nested.status.toLowerCase() : '';
-                const rApproved = nested.approved;
                 const rNotes =
                   typeof nested.admin_notes === 'string'
                     ? nested.admin_notes
@@ -1498,12 +1589,12 @@ async function startServer() {
                       ? nested.rejection_reason
                       : null;
 
-                if ((localOrder.status || 'approved') === 'pending') {
-                  if (rApproved === true || rStatus === 'approved') {
-                    await processOrderApproval(orderId);
-                  } else if (rApproved === false || rStatus === 'rejected' || rStatus === 'cancelled') {
-                    await processOrderRejection(orderId, rNotes);
-                  }
+                const decision = interpretOrderDecision(nested, 'poll');
+                const localStatus = localOrder.status || 'approved';
+                if (decision === 'approve' && (localStatus === 'pending' || (localStatus === 'rejected' && !localOrder.rejection_reason))) {
+                  await processOrderApproval(orderId);
+                } else if (decision === 'reject' && localStatus === 'pending') {
+                  await processOrderRejection(orderId, rNotes);
                 }
               } catch {
                 console.warn('WebKino status GET returned non-JSON body.');

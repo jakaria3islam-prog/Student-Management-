@@ -643,9 +643,27 @@ export function SubscriptionView({
                         </div>
                       ) : st === 'rejected' ? (
                         <div>
-                          <span className="inline-flex px-2 py-0.5 rounded-full bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] font-semibold">
-                            {lang === 'bn' ? 'বাতিল' : 'Rejected'}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex px-2 py-0.5 rounded-full bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] font-semibold">
+                              {lang === 'bn' ? 'বাতিল' : 'Rejected'}
+                            </span>
+                            {!p.rejectionReason && (
+                              <button
+                                type="button"
+                                disabled={checkingOrderId === p.id}
+                                onClick={async () => {
+                                  setCheckingOrderId(p.id);
+                                  await checkOrderStatus(p.id);
+                                  setCheckingOrderId(null);
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[#E5E7F0] text-[10px] font-medium text-[#231F6B] hover:bg-[#F8F8FC] cursor-pointer disabled:opacity-50"
+                                title={lang === 'bn' ? 'স্ট্যাটাস যাচাই করুন' : 'Check status'}
+                              >
+                                <RefreshCw className={`h-2.5 w-2.5 ${checkingOrderId === p.id ? 'animate-spin' : ''}`} />
+                                {lang === 'bn' ? 'চেক' : 'Check'}
+                              </button>
+                            )}
+                          </div>
                           {p.rejectionReason && (
                             <p className="text-[11px] text-[#991B1B] mt-0.5">{p.rejectionReason}</p>
                           )}
