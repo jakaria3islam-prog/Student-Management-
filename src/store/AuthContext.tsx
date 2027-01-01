@@ -19,6 +19,7 @@ import type {
   SubscriptionPayMethod,
   SubscriptionState,
 } from '../types/auth';
+import { apiUrl } from '../utils/api';
 
 const TRIAL_DAYS = 15;
 const TRIAL_MAX_STUDENTS = 50;
@@ -166,7 +167,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    fetch('/api/config')
+    fetch(apiUrl('/api/config'))
       .then((res) => (res.ok ? res.json() : null))
       .then(
         (
@@ -202,7 +203,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (init?.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
-    const res = await fetch(input, { ...init, headers });
+    const target = typeof input === 'string' ? apiUrl(input) : input;
+    const res = await fetch(target, { ...init, headers });
     if (res.status === 402) {
       try {
         const clone = res.clone();
@@ -221,7 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (fbUser: FirebaseUser): Promise<SubscriptionState | null> => {
       try {
         const idToken = await fbUser.getIdToken();
-        const res = await fetch('/api/me', {
+        const res = await fetch(apiUrl('/api/me'), {
           headers: { Authorization: `Bearer ${idToken}` },
         });
         const data = (await res.json()) as {

@@ -36,6 +36,7 @@ import { CoachingProvider } from './store/CoachingContext';
 import { SmsProvider, useSms } from './store/SmsContext';
 import type { PlanId, SubscriptionState } from './types/auth';
 import type { NavSection } from './types/sms';
+import { apiUrl } from './utils/api';
 import { isInstalledApp } from './utils/isAppShell';
 import { canAccessNav, defaultNavForRole } from './utils/permissions';
 
@@ -89,7 +90,7 @@ function SubscriptionLiveSync() {
       activeController = new AbortController();
       try {
         const token = await fbUser.getIdToken();
-        const res = await fetch('/api/support/stream', {
+        const res = await fetch(apiUrl('/api/support/stream'), {
           headers: { Authorization: `Bearer ${token}` },
           signal: activeController.signal,
         });
